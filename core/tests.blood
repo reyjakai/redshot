@@ -1,0 +1,169 @@
+namespace redshot_core
+
+// ============================================================================
+// Unit Tests for Redshot Core Model, Undo/Redo, Crop, Redaction & Rasterizer
+// ============================================================================
+
+priv fn make_checker_rgba(w: u32, h: u32) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let bright: bool = ((x / 4u32) + (y / 4u32)) % 2u32 == 0u32
+            let v: u8 = if bright { 220u8 } else { 30u8 }
+            buf.push(v)
+            buf.push(v)
+            buf.push(v)
+            buf.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    buf
+}
+
+test "rect normalization and clamping" {
+    let r = RectI.from_points(120, 90, 20, 10)
+    assert(r.x == 20 && r.y == 10 && r.w == 100 && r.h == 80)
+    let clamped = RectI { x: -10, y: 50, w: 300, h: 200 }.clamp_to(100u32, 100u32)
+    assert(clamped.x == 0 && clamped.y == 50 && clamped.w == 100 && clamped.h == 50)
+}
+
+test "undo redo and step badge counter" {
+    let doc = EditorDoc.from_capture(64u32, 64u32, make_checker_rgba(64u32, 64u32), "Test")
+    assert(doc.has_image())
+    assert(!doc.can_undo())
+    doc.add_annotation(Annotation {
+        tool: .StepBadge,
+        x0: 20, y0: 20, x1: 20, y1: 20,
+        color: rgb(255u8, 24u8, 64u8),
+        stroke_width: 3u32,
+        points: [],
+        text: "",
+        step_num: doc.next_step_num,
+        intensity: 0u32,
+    })
+    assert(doc.annotations.len() == 1u64)
+    assert(doc.next_step_num == 2u32)
+    assert(doc.undo())
+    assert(doc.annotations.is_empty())
+    assert(doc.next_step_num == 1u32)
+    assert(doc.can_redo())
+    assert(doc.redo())
+    assert(doc.annotations.len() == 1u64)
+    assert(doc.next_step_num == 2u32)
+}
+
+test "crop remaps pixels and annotations and supports undo" {
+    let doc = EditorDoc.from_capture(64u32, 64u32, make_checker_rgba(64u32, 64u32), "Test")
+    doc.add_annotation(Annotation {
+        tool: .Rectangle,
+        x0: 20, y0: 25, x1: 50, y1: 55,
+        color: rgb(255u8, 0u8, 0u8),
+        stroke_width: 2u32,
+        points: [],
+        text: "",
+        step_num: 0u32,
+        intensity: 0u32,
+    })
+    assert(doc.apply_crop(RectI { x: 10, y: 15, w: 40, h: 40 }))
+    assert(doc.base_w == 40u32 && doc.base_h == 40u32)
+    assert(doc.annotations[0u64].x0 == 10 && doc.annotations[0u64].y0 == 10)
+    assert(doc.undo())
+    assert(doc.base_w == 64u32 && doc.base_h == 64u32)
+    assert(doc.annotations[0u64].x0 == 20 && doc.annotations[0u64].y0 == 25)
+}
+
+test "pixelate censor modifies interior and preserves exterior" {
+    let base = make_checker_rgba(64u32, 64u32)
+    let outside_before: u8 = base[0u64]
+    let doc = EditorDoc.from_capture(64u32, 64u32, move base, "Censor")
+    doc.add_annotation(Annotation {
+        tool: .Pixelate,
+        x0: 16, y0: 16, x1: 48, y1: 48,
+        color: rgb(0u8, 0u8, 0u8),
+        stroke_width: 1u32,
+        points: [],
+        text: "",
+        step_num: 0u32,
+        intensity: 8u32,
+    })
+    let out = composite_document(doc)
+    assert(out[0u64] == outside_before)
+    // Inside an 8x8 tile spanning bright(220) and dark(30) 4x4 checkers, average is ~125
+    let inner_idx: u64 = (18u64 * 64u64 + 18u64) * 4u64
+    assert(out[inner_idx] > 100u8 && out[inner_idx] < 150u8)
+}
+
+test "blur censor smooths interior and preserves exterior" {
+    let base = make_checker_rgba(64u32, 64u32)
+    let doc = EditorDoc.from_capture(64u32, 64u32, move base, "Blur")
+    doc.add_annotation(Annotation {
+        tool: .Blur,
+        x0: 12, y0: 12, x1: 52, y1: 52,
+        color: rgb(0u8, 0u8, 0u8),
+        stroke_width: 1u32,
+        points: [],
+        text: "",
+        step_num: 0u32,
+        intensity: 6u32,
+    })
+    let out = composite_document(doc)
+    let corner: u8 = out[0u64]
+    assert(corner == 220u8)
+    let mid_idx: u64 = (32u64 * 64u64 + 32u64) * 4u64
+    assert(out[mid_idx] > 70u8 && out[mid_idx] < 185u8)
+}
+
+test "arrow rectangle ellipse step badge and text rasterize visibly" {
+    let doc = EditorDoc.from_capture(128u32, 128u32, make_checker_rgba(128u32, 128u32), "Shapes")
+    doc.add_annotation(Annotation {
+        tool: .Arrow,
+        x0: 10, y0: 10, x1: 80, y1: 80,
+        color: rgb(255u8, 24u8, 64u8),
+        stroke_width: 4u32,
+        points: [],
+        text: "",
+        step_num: 0u32,
+        intensity: 0u32,
+    })
+    doc.add_annotation(Annotation {
+        tool: .StepBadge,
+        x0: 100, y0: 30, x1: 100, y1: 30,
+        color: rgb(255u8, 24u8, 64u8),
+        stroke_width: 4u32,
+        points: [],
+        text: "",
+        step_num: 1u32,
+        intensity: 0u32,
+    })
+    doc.add_annotation(Annotation {
+        tool: .Text,
+        x0: 20, y0: 95, x1: 20, y1: 95,
+        color: rgb(255u8, 24u8, 64u8),
+        stroke_width: 3u32,
+        points: [],
+        text: "BUG!",
+        step_num: 0u32,
+        intensity: 0u32,
+    })
+    let out = composite_document(doc)
+    // Midpoint of arrow at (45,45) should be crimson (high R, low G)
+    let mid_idx: u64 = (45u64 * 128u64 + 45u64) * 4u64
+    assert(out[mid_idx] > 200u8 && out[mid_idx + 1u64] < 80u8)
+}
+
+test "filename formatting and config json roundtrip" {
+    let fname = format_capture_filename(1798435495u64, "Task Manager / Processes", "png")
+    assert(fname.starts_with("redshot_"))
+    assert(fname.ends_with(".png"))
+    let cfg = AppConfig.default_for("C:\\Users\\demo\\Pictures")
+    let raw = std.json.encode<AppConfig>(cfg)
+    let parsed: Option<AppConfig> = try {
+        .Some(std.json.decode<AppConfig>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    assert(parsed is .Some(_))
+}

@@ -1,0 +1,705 @@
+namespace redshot_core
+
+// ============================================================================
+// Pure-Blood RGBA8 Software Compositor & Anti-Aliased Annotation Rasterizer
+// ============================================================================
+
+priv fn clamp_u8(v: i32) -> u8 {
+    if v <= 0 {
+        0u8
+    } else if v >= 255 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+priv fn blend_pixel(mut buf: [u8], w: u32, h: u32, x: i32, y: i32, c: Rgba, cov: f32) {
+    if x < 0 || y < 0 || x >= w.to_i32() || y >= h.to_i32() || cov <= 0.001f32 {
+        return
+    }
+    let alpha: f32 = (c.a.to_f32() / 255.0f32) * std.num.clamp<f32>(cov, 0.0f32, 1.0f32)
+    if alpha <= 0.001f32 {
+        return
+    }
+    let idx: u64 = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    let inv: f32 = 1.0f32 - alpha
+    let nr: f32 = c.r.to_f32() * alpha + buf[idx].to_f32() * inv
+    let ng: f32 = c.g.to_f32() * alpha + buf[idx + 1u64].to_f32() * inv
+    let nb: f32 = c.b.to_f32() * alpha + buf[idx + 2u64].to_f32() * inv
+    buf[idx] = clamp_u8(std.f32.round(nr).to_i32())
+    buf[idx + 1u64] = clamp_u8(std.f32.round(ng).to_i32())
+    buf[idx + 2u64] = clamp_u8(std.f32.round(nb).to_i32())
+    buf[idx + 3u64] = 255u8
+}
+
+/// Highlighter multiply-tint blend so dark text underneath stays 100% sharp.
+priv fn highlight_pixel(mut buf: [u8], w: u32, h: u32, x: i32, y: i32, c: Rgba) {
+    if x < 0 || y < 0 || x >= w.to_i32() || y >= h.to_i32() {
+        return
+    }
+    let idx: u64 = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    let dr: f32 = buf[idx].to_f32()
+    let dg: f32 = buf[idx + 1u64].to_f32()
+    let db: f32 = buf[idx + 2u64].to_f32()
+    // Multiply + gentle screen lift so dark backgrounds still show the highlight
+    let mr: f32 = (dr * c.r.to_f32()) / 255.0f32
+    let mg: f32 = (dg * c.g.to_f32()) / 255.0f32
+    let mb: f32 = (db * c.b.to_f32()) / 255.0f32
+    let out_r: f32 = dr * 0.35f32 + mr * 0.45f32 + c.r.to_f32() * 0.20f32
+    let out_g: f32 = dg * 0.35f32 + mg * 0.45f32 + c.g.to_f32() * 0.20f32
+    let out_b: f32 = db * 0.35f32 + mb * 0.45f32 + c.b.to_f32() * 0.20f32
+    buf[idx] = clamp_u8(std.f32.round(out_r).to_i32())
+    buf[idx + 1u64] = clamp_u8(std.f32.round(out_g).to_i32())
+    buf[idx + 2u64] = clamp_u8(std.f32.round(out_b).to_i32())
+    buf[idx + 3u64] = 255u8
+}
+
+priv fn dist_point_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx: f32 = bx - ax
+    let aby: f32 = by - ay
+    let apx: f32 = px - ax
+    let apy: f32 = py - ay
+    let len2: f32 = abx * abx + aby * aby
+    if len2 <= 0.0001f32 {
+        return std.f32.sqrt(apx * apx + apy * apy)
+    }
+    let t: f32 = std.num.clamp<f32>((apx * abx + apy * aby) / len2, 0.0f32, 1.0f32)
+    let cx: f32 = ax + abx * t
+    let cy: f32 = ay + aby * t
+    let dx: f32 = px - cx
+    let dy: f32 = py - cy
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+priv fn draw_capsule_aa(
+    mut buf: [u8],
+    w: u32,
+    h: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    c: Rgba,
+) {
+    let pad: i32 = std.f32.ceil(radius + 2.0f32).to_i32()
+    let min_x: i32 = std.num.max<i32>(0, std.f32.floor(std.num.min<f32>(x0, x1)).to_i32() - pad)
+    let max_x: i32 = std.num.min<i32>(w.to_i32() - 1, std.f32.ceil(std.num.max<f32>(x0, x1)).to_i32() + pad)
+    let min_y: i32 = std.num.max<i32>(0, std.f32.floor(std.num.min<f32>(y0, y1)).to_i32() - pad)
+    let max_y: i32 = std.num.min<i32>(h.to_i32() - 1, std.f32.ceil(std.num.max<f32>(y0, y1)).to_i32() + pad)
+
+    let py: i32 = min_y
+    while py <= max_y {
+        let px: i32 = min_x
+        while px <= max_x {
+            let d: f32 = dist_point_segment(px.to_f32() + 0.5f32, py.to_f32() + 0.5f32, x0, y0, x1, y1)
+            let cov: f32 = std.num.clamp<f32>(radius + 0.5f32 - d, 0.0f32, 1.0f32)
+            if cov > 0.0f32 {
+                blend_pixel(mut buf, w, h, px, py, c, cov)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+priv fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+priv fn draw_triangle_filled(
+    mut buf: [u8],
+    w: u32,
+    h: u32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    cx: f32,
+    cy: f32,
+    col: Rgba,
+) {
+    let min_x: i32 = std.num.max<i32>(0, std.f32.floor(std.num.min<f32>(ax, std.num.min<f32>(bx, cx))).to_i32() - 1)
+    let max_x: i32 = std.num.min<i32>(w.to_i32() - 1, std.f32.ceil(std.num.max<f32>(ax, std.num.max<f32>(bx, cx))).to_i32() + 1)
+    let min_y: i32 = std.num.max<i32>(0, std.f32.floor(std.num.min<f32>(ay, std.num.min<f32>(by, cy))).to_i32() - 1)
+    let max_y: i32 = std.num.min<i32>(h.to_i32() - 1, std.f32.ceil(std.num.max<f32>(ay, std.num.max<f32>(by, cy))).to_i32() + 1)
+
+    let area: f32 = edge_fn(ax, ay, bx, by, cx, cy)
+    if area > -0.001f32 && area < 0.001f32 {
+        return
+    }
+    let sign: f32 = if area > 0.0f32 { 1.0f32 } else { -1.0f32 }
+
+    let py: i32 = min_y
+    while py <= max_y {
+        let px: i32 = min_x
+        while px <= max_x {
+            // 2x2 subpixel supersampling for crisp anti-aliased arrowheads
+            let hits: i32 = 0
+            let sy: i32 = 0
+            while sy < 2 {
+                let sx: i32 = 0
+                while sx < 2 {
+                    let qx: f32 = px.to_f32() + 0.25f32 + sx.to_f32() * 0.5f32
+                    let qy: f32 = py.to_f32() + 0.25f32 + sy.to_f32() * 0.5f32
+                    let e0: f32 = edge_fn(ax, ay, bx, by, qx, qy) * sign
+                    let e1: f32 = edge_fn(bx, by, cx, cy, qx, qy) * sign
+                    let e2: f32 = edge_fn(cx, cy, ax, ay, qx, qy) * sign
+                    if e0 >= 0.0f32 && e1 >= 0.0f32 && e2 >= 0.0f32 {
+                        hits += 1
+                    }
+                    sx += 1
+                }
+                sy += 1
+            }
+            if hits > 0 {
+                blend_pixel(mut buf, w, h, px, py, col, hits.to_f32() * 0.25f32)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+priv fn draw_arrow(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    let x0: f32 = ann.x0.to_f32()
+    let y0: f32 = ann.y0.to_f32()
+    let x1: f32 = ann.x1.to_f32()
+    let y1: f32 = ann.y1.to_f32()
+    let dx: f32 = x1 - x0
+    let dy: f32 = y1 - y0
+    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy)
+    if dist < 2.0f32 {
+        return
+    }
+    let ux: f32 = dx / dist
+    let uy: f32 = dy / dist
+    let px: f32 = -uy
+    let py: f32 = ux
+
+    let sw: f32 = std.num.max<f32>(2.0f32, ann.stroke_width.to_f32())
+    let head_len: f32 = std.num.min<f32>(dist * 0.45f32, sw * 4.2f32 + 10.0f32)
+    let head_half_w: f32 = head_len * 0.52f32
+
+    let shaft_end_x: f32 = x1 - ux * (head_len * 0.72f32)
+    let shaft_end_y: f32 = y1 - uy * (head_len * 0.72f32)
+
+    // Subtle dark drop shadow for readability on bright screenshots
+    let shadow: Rgba = rgba(0u8, 0u8, 0u8, 100u8)
+    draw_capsule_aa(mut buf, w, h, x0 + 1.5f32, y0 + 2.0f32, shaft_end_x + 1.5f32, shaft_end_y + 2.0f32, sw * 0.52f32, shadow)
+
+    let bx: f32 = x1 - ux * head_len
+    let by: f32 = y1 - uy * head_len
+    let lx: f32 = bx + px * head_half_w
+    let ly: f32 = by + py * head_half_w
+    let rx: f32 = bx - px * head_half_w
+    let ry: f32 = by - py * head_half_w
+
+    draw_triangle_filled(mut buf, w, h, x1 + 1.5f32, y1 + 2.0f32, lx + 1.5f32, ly + 2.0f32, rx + 1.5f32, ry + 2.0f32, shadow)
+    draw_capsule_aa(mut buf, w, h, x0, y0, shaft_end_x, shaft_end_y, sw * 0.5f32, ann.color)
+    draw_triangle_filled(mut buf, w, h, x1, y1, lx, ly, rx, ry, ann.color)
+}
+
+priv fn draw_rect_stroke(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    let r: RectI = RectI.from_points(ann.x0, ann.y0, ann.x1, ann.y1)
+    if r.w < 2 || r.h < 2 {
+        return
+    }
+    let t: i32 = std.num.max<i32>(1, ann.stroke_width.to_i32())
+    let x0: i32 = r.x
+    let y0: i32 = r.y
+    let x1: i32 = r.x + r.w
+    let y1: i32 = r.y + r.h
+
+    let py: i32 = std.num.max<i32>(0, y0)
+    let py_end: i32 = std.num.min<i32>(h.to_i32(), y1)
+    let px_start: i32 = std.num.max<i32>(0, x0)
+    let px_end: i32 = std.num.min<i32>(w.to_i32(), x1)
+    while py < py_end {
+        let on_h_band: bool = (py - y0) < t || (y1 - 1 - py) < t
+        let px: i32 = px_start
+        while px < px_end {
+            if on_h_band || (px - x0) < t || (x1 - 1 - px) < t {
+                blend_pixel(mut buf, w, h, px, py, ann.color, 1.0f32)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+priv fn draw_rect_filled(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    let r: RectI = RectI.from_points(ann.x0, ann.y0, ann.x1, ann.y1).clamp_to(w, h)
+    if r.is_empty() {
+        return
+    }
+    let py: i32 = r.y
+    while py < r.y + r.h {
+        let px: i32 = r.x
+        while px < r.x + r.w {
+            blend_pixel(mut buf, w, h, px, py, ann.color, 1.0f32)
+            px += 1
+        }
+        py += 1
+    }
+}
+
+priv fn draw_highlight(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    let r: RectI = RectI.from_points(ann.x0, ann.y0, ann.x1, ann.y1).clamp_to(w, h)
+    if r.is_empty() {
+        return
+    }
+    let py: i32 = r.y
+    while py < r.y + r.h {
+        let px: i32 = r.x
+        while px < r.x + r.w {
+            highlight_pixel(mut buf, w, h, px, py, ann.color)
+            px += 1
+        }
+        py += 1
+    }
+}
+
+priv fn draw_ellipse_stroke(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    let r: RectI = RectI.from_points(ann.x0, ann.y0, ann.x1, ann.y1)
+    if r.w < 4 || r.h < 4 {
+        return
+    }
+    let rx: f32 = r.w.to_f32() * 0.5f32
+    let ry: f32 = r.h.to_f32() * 0.5f32
+    let cx: f32 = r.x.to_f32() + rx
+    let cy: f32 = r.y.to_f32() + ry
+    let half_t: f32 = std.num.max<f32>(1.0f32, ann.stroke_width.to_f32() * 0.5f32)
+
+    let pad: i32 = std.f32.ceil(half_t + 2.0f32).to_i32()
+    let min_x: i32 = std.num.max<i32>(0, r.x - pad)
+    let max_x: i32 = std.num.min<i32>(w.to_i32() - 1, r.x + r.w + pad)
+    let min_y: i32 = std.num.max<i32>(0, r.y - pad)
+    let max_y: i32 = std.num.min<i32>(h.to_i32() - 1, r.y + r.h + pad)
+
+    let py: i32 = min_y
+    while py <= max_y {
+        let ny: f32 = (py.to_f32() + 0.5f32 - cy) / ry
+        let ny2: f32 = ny * ny
+        let px: i32 = min_x
+        while px <= max_x {
+            let nx: f32 = (px.to_f32() + 0.5f32 - cx) / rx
+            let f_val: f32 = nx * nx + ny2 - 1.0f32
+            let gx: f32 = (2.0f32 * nx) / rx
+            let gy: f32 = (2.0f32 * ny) / ry
+            let grad: f32 = std.f32.sqrt(gx * gx + gy * gy)
+            if grad > 0.0001f32 {
+                let d: f32 = std.f32.abs(f_val) / grad
+                let cov: f32 = std.num.clamp<f32>(half_t + 0.5f32 - d, 0.0f32, 1.0f32)
+                if cov > 0.0f32 {
+                    blend_pixel(mut buf, w, h, px, py, ann.color, cov)
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+priv fn draw_freehand(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    let rad: f32 = std.num.max<f32>(1.2f32, ann.stroke_width.to_f32() * 0.5f32)
+    if ann.points.len() < 2u64 {
+        draw_capsule_aa(mut buf, w, h, ann.x0.to_f32(), ann.y0.to_f32(), ann.x1.to_f32(), ann.y1.to_f32(), rad, ann.color)
+        return
+    }
+    let i: u64 = 1u64
+    while i < ann.points.len() {
+        let a: Pt = ann.points[i - 1u64]
+        let b: Pt = ann.points[i]
+        draw_capsule_aa(mut buf, w, h, a.x.to_f32(), a.y.to_f32(), b.x.to_f32(), b.y.to_f32(), rad, ann.color)
+        i += 1u64
+    }
+}
+
+/// Irreversible mosaic pixelate censor (block-averages RGBA in `block x block` tiles).
+priv fn apply_pixelate(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    let r: RectI = RectI.from_points(ann.x0, ann.y0, ann.x1, ann.y1).clamp_to(w, h)
+    if r.is_empty() {
+        return
+    }
+    let block: i32 = std.num.clamp<i32>(ann.intensity.to_i32(), 6, 48)
+    let by: i32 = r.y
+    while by < r.y + r.h {
+        let y_end: i32 = std.num.min<i32>(r.y + r.h, by + block)
+        let bx: i32 = r.x
+        while bx < r.x + r.w {
+            let x_end: i32 = std.num.min<i32>(r.x + r.w, bx + block)
+            let sr: u64 = 0u64
+            let sg: u64 = 0u64
+            let sb: u64 = 0u64
+            let cnt: u64 = 0u64
+            let yy: i32 = by
+            while yy < y_end {
+                let xx: i32 = bx
+                while xx < x_end {
+                    let idx: u64 = (yy.to_u64() * w.to_u64() + xx.to_u64()) * 4u64
+                    sr += buf[idx].to_u64()
+                    sg += buf[idx + 1u64].to_u64()
+                    sb += buf[idx + 2u64].to_u64()
+                    cnt += 1u64
+                    xx += 1
+                }
+                yy += 1
+            }
+            if cnt > 0u64 {
+                let ar: u8 = (sr / cnt).to_u8()
+                let ag: u8 = (sg / cnt).to_u8()
+                let ab: u8 = (sb / cnt).to_u8()
+                let yy2: i32 = by
+                while yy2 < y_end {
+                    let xx2: i32 = bx
+                    while xx2 < x_end {
+                        let idx: u64 = (yy2.to_u64() * w.to_u64() + xx2.to_u64()) * 4u64
+                        buf[idx] = ar
+                        buf[idx + 1u64] = ag
+                        buf[idx + 2u64] = ab
+                        buf[idx + 3u64] = 255u8
+                        xx2 += 1
+                    }
+                    yy2 += 1
+                }
+            }
+            bx += block
+        }
+        by += block
+    }
+}
+
+/// Irreversible 3-pass separable box blur (smooth Gaussian censor) inside `r`.
+priv fn apply_blur(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    let r: RectI = RectI.from_points(ann.x0, ann.y0, ann.x1, ann.y1).clamp_to(w, h)
+    if r.w < 2 || r.h < 2 {
+        return
+    }
+    let rad: i32 = std.num.clamp<i32>(ann.intensity.to_i32(), 4, 24)
+    let rw: i32 = r.w
+    let rh: i32 = r.h
+    let tmp: Vec<u8> = Vec.with_capacity(rw.to_u64() * rh.to_u64() * 4u64)
+    let fill_i: u64 = 0u64
+    let total_b: u64 = rw.to_u64() * rh.to_u64() * 4u64
+    while fill_i < total_b {
+        tmp.push(0u8)
+        fill_i += 1u64
+    }
+
+    let pass: i32 = 0
+    while pass < 3 {
+        // Horizontal pass: buf -> tmp
+        let y: i32 = 0
+        while y < rh {
+            let gy: u64 = (r.y + y).to_u64()
+            let x: i32 = 0
+            while x < rw {
+                let x0: i32 = std.num.max<i32>(0, x - rad)
+                let x1: i32 = std.num.min<i32>(rw - 1, x + rad)
+                let sr: u64 = 0u64
+                let sg: u64 = 0u64
+                let sb: u64 = 0u64
+                let cnt: u64 = (x1 - x0 + 1).to_u64()
+                let xx: i32 = x0
+                while xx <= x1 {
+                    let idx: u64 = (gy * w.to_u64() + (r.x + xx).to_u64()) * 4u64
+                    sr += buf[idx].to_u64()
+                    sg += buf[idx + 1u64].to_u64()
+                    sb += buf[idx + 2u64].to_u64()
+                    xx += 1
+                }
+                let tidx: u64 = (y.to_u64() * rw.to_u64() + x.to_u64()) * 4u64
+                tmp[tidx] = (sr / cnt).to_u8()
+                tmp[tidx + 1u64] = (sg / cnt).to_u8()
+                tmp[tidx + 2u64] = (sb / cnt).to_u8()
+                tmp[tidx + 3u64] = 255u8
+                x += 1
+            }
+            y += 1
+        }
+        // Vertical pass: tmp -> buf
+        let y2: i32 = 0
+        while y2 < rh {
+            let y0: i32 = std.num.max<i32>(0, y2 - rad)
+            let y1: i32 = std.num.min<i32>(rh - 1, y2 + rad)
+            let cnt: u64 = (y1 - y0 + 1).to_u64()
+            let gy: u64 = (r.y + y2).to_u64()
+            let x2: i32 = 0
+            while x2 < rw {
+                let sr: u64 = 0u64
+                let sg: u64 = 0u64
+                let sb: u64 = 0u64
+                let yy: i32 = y0
+                while yy <= y1 {
+                    let tidx: u64 = (yy.to_u64() * rw.to_u64() + x2.to_u64()) * 4u64
+                    sr += tmp[tidx].to_u64()
+                    sg += tmp[tidx + 1u64].to_u64()
+                    sb += tmp[tidx + 2u64].to_u64()
+                    yy += 1
+                }
+                let idx: u64 = (gy * w.to_u64() + (r.x + x2).to_u64()) * 4u64
+                buf[idx] = (sr / cnt).to_u8()
+                buf[idx + 1u64] = (sg / cnt).to_u8()
+                buf[idx + 2u64] = (sb / cnt).to_u8()
+                buf[idx + 3u64] = 255u8
+                x2 += 1
+            }
+            y2 += 1
+        }
+        pass += 1
+    }
+}
+
+// ============================================================================
+// Crisp Scalable 5x7 Bitmap Font (ASCII 32..126) for Step Badges & Text Callouts
+// Each glyph is 7 rows of 5 bits (MSB bit 4 = left column).
+// ============================================================================
+
+priv fn glyph_row(ch: u8, row: i32) -> u8 {
+    let c: u8 = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+    if c == 48u8 { // '0'
+        if row == 0 || row == 6 { 14u8 } else if row == 2 { 19u8 } else if row == 3 { 21u8 } else if row == 4 { 25u8 } else { 17u8 }
+    } else if c == 49u8 { // '1'
+        if row == 0 { 4u8 } else if row == 1 { 12u8 } else if row == 6 { 14u8 } else { 4u8 }
+    } else if c == 50u8 { // '2'
+        if row == 0 { 14u8 } else if row == 1 { 17u8 } else if row == 2 { 1u8 } else if row == 3 { 6u8 } else if row == 4 { 8u8 } else if row == 5 { 16u8 } else { 31u8 }
+    } else if c == 51u8 { // '3'
+        if row == 0 || row == 6 { 14u8 } else if row == 3 { 6u8 } else if row == 1 || row == 5 { 17u8 } else { 1u8 }
+    } else if c == 52u8 { // '4'
+        if row == 0 { 2u8 } else if row == 1 { 6u8 } else if row == 2 { 10u8 } else if row == 3 { 18u8 } else if row == 4 { 31u8 } else { 2u8 }
+    } else if c == 53u8 { // '5'
+        if row == 0 { 31u8 } else if row == 1 { 16u8 } else if row == 2 { 30u8 } else if row == 3 || row == 4 { 1u8 } else if row == 5 { 17u8 } else { 14u8 }
+    } else if c == 54u8 { // '6'
+        if row == 0 { 6u8 } else if row == 1 { 8u8 } else if row == 2 { 16u8 } else if row == 3 { 30u8 } else if row == 4 || row == 5 { 17u8 } else { 14u8 }
+    } else if c == 55u8 { // '7'
+        if row == 0 { 31u8 } else if row == 1 { 1u8 } else if row == 2 { 2u8 } else if row == 3 { 4u8 } else { 8u8 }
+    } else if c == 56u8 { // '8'
+        if row == 0 || row == 3 || row == 6 { 14u8 } else { 17u8 }
+    } else if c == 57u8 { // '9'
+        if row == 0 || row == 3 { 14u8 } else if row == 1 || row == 2 { 17u8 } else if row == 4 { 1u8 } else if row == 5 { 2u8 } else { 12u8 }
+    } else if c == 65u8 { // 'A'
+        if row == 0 { 14u8 } else if row == 3 { 31u8 } else { 17u8 }
+    } else if c == 66u8 { // 'B'
+        if row == 0 || row == 3 || row == 6 { 30u8 } else { 17u8 }
+    } else if c == 67u8 { // 'C'
+        if row == 0 || row == 6 { 14u8 } else if row == 1 || row == 5 { 17u8 } else { 16u8 }
+    } else if c == 68u8 { // 'D'
+        if row == 0 || row == 6 { 28u8 } else if row == 1 || row == 5 { 18u8 } else { 17u8 }
+    } else if c == 69u8 { // 'E'
+        if row == 0 || row == 6 { 31u8 } else if row == 3 { 30u8 } else { 16u8 }
+    } else if c == 70u8 { // 'F'
+        if row == 0 { 31u8 } else if row == 3 { 30u8 } else { 16u8 }
+    } else if c == 71u8 { // 'G'
+        if row == 0 || row == 6 { 14u8 } else if row == 1 { 17u8 } else if row == 2 { 16u8 } else if row == 3 { 23u8 } else { 17u8 }
+    } else if c == 72u8 { // 'H'
+        if row == 3 { 31u8 } else { 17u8 }
+    } else if c == 73u8 { // 'I'
+        if row == 0 || row == 6 { 14u8 } else { 4u8 }
+    } else if c == 74u8 { // 'J'
+        if row == 0 { 7u8 } else if row == 6 { 12u8 } else if row == 5 { 18u8 } else { 2u8 }
+    } else if c == 75u8 { // 'K'
+        if row == 0 || row == 6 { 17u8 } else if row == 1 || row == 5 { 18u8 } else if row == 2 || row == 4 { 20u8 } else { 24u8 }
+    } else if c == 76u8 { // 'L'
+        if row == 6 { 31u8 } else { 16u8 }
+    } else if c == 77u8 { // 'M'
+        if row == 1 { 27u8 } else if row == 2 { 21u8 } else if row == 3 { 21u8 } else { 17u8 }
+    } else if c == 78u8 { // 'N'
+        if row == 1 { 25u8 } else if row == 2 { 21u8 } else if row == 3 { 19u8 } else { 17u8 }
+    } else if c == 79u8 { // 'O'
+        if row == 0 || row == 6 { 14u8 } else { 17u8 }
+    } else if c == 80u8 { // 'P'
+        if row == 0 || row == 3 { 30u8 } else if row == 1 || row == 2 { 17u8 } else { 16u8 }
+    } else if c == 81u8 { // 'Q'
+        if row == 0 { 14u8 } else if row == 4 { 21u8 } else if row == 5 { 18u8 } else if row == 6 { 13u8 } else { 17u8 }
+    } else if c == 82u8 { // 'R'
+        if row == 0 || row == 3 { 30u8 } else if row == 4 { 20u8 } else if row == 5 { 18u8 } else { 17u8 }
+    } else if c == 83u8 { // 'S'
+        if row == 0 || row == 6 { 14u8 } else if row == 1 { 17u8 } else if row == 2 { 16u8 } else if row == 3 { 14u8 } else if row == 4 { 1u8 } else { 17u8 }
+    } else if c == 84u8 { // 'T'
+        if row == 0 { 31u8 } else { 4u8 }
+    } else if c == 85u8 { // 'U'
+        if row == 6 { 14u8 } else { 17u8 }
+    } else if c == 86u8 { // 'V'
+        if row == 5 { 10u8 } else if row == 6 { 4u8 } else { 17u8 }
+    } else if c == 87u8 { // 'W'
+        if row == 4 { 21u8 } else if row == 5 { 27u8 } else { 17u8 }
+    } else if c == 88u8 { // 'X'
+        if row == 0 || row == 6 { 17u8 } else if row == 1 || row == 5 { 17u8 } else if row == 2 || row == 4 { 10u8 } else { 4u8 }
+    } else if c == 89u8 { // 'Y'
+        if row == 0 || row == 1 { 17u8 } else if row == 2 { 10u8 } else { 4u8 }
+    } else if c == 90u8 { // 'Z'
+        if row == 0 || row == 6 { 31u8 } else if row == 1 { 1u8 } else if row == 2 { 2u8 } else if row == 3 { 4u8 } else if row == 4 { 8u8 } else { 16u8 }
+    } else if c == 33u8 { // '!'
+        if row == 5 { 0u8 } else { 4u8 }
+    } else if c == 45u8 { // '-'
+        if row == 3 { 14u8 } else { 0u8 }
+    } else if c == 46u8 { // '.'
+        if row == 6 { 4u8 } else { 0u8 }
+    } else if c == 58u8 { // ':'
+        if row == 2 || row == 5 { 4u8 } else { 0u8 }
+    } else if c == 63u8 { // '?'
+        if row == 0 { 14u8 } else if row == 1 { 17u8 } else if row == 2 { 2u8 } else if row == 3 || row == 4 { 4u8 } else if row == 6 { 4u8 } else { 0u8 }
+    } else if c == 47u8 { // '/'
+        if row == 1 { 1u8 } else if row == 2 { 2u8 } else if row == 3 { 4u8 } else if row == 4 { 8u8 } else if row == 5 { 16u8 } else { 0u8 }
+    } else {
+        0u8
+    }
+}
+
+priv fn draw_bitmap_text(mut buf: [u8], w: u32, h: u32, text: str, x: i32, y: i32, scale: i32, col: Rgba) {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let sc: i32 = std.num.max<i32>(1, scale)
+    let cx: i32 = x
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let ch: u8 = bytes[i]
+        let row: i32 = 0
+        while row < 7 {
+            let bits: u8 = glyph_row(ch, row)
+            let bit: i32 = 0
+            while bit < 5 {
+                let mask: u8 = (1u8 << (4 - bit).to_u8())
+                if (bits & mask) != 0u8 {
+                    let sy: i32 = 0
+                    while sy < sc {
+                        let sx: i32 = 0
+                        while sx < sc {
+                            blend_pixel(mut buf, w, h, cx + bit * sc + sx, y + row * sc + sy, col, 1.0f32)
+                            sx += 1
+                        }
+                        sy += 1
+                    }
+                }
+                bit += 1
+            }
+            row += 1
+        }
+        cx += 6 * sc
+        i += 1u64
+    }
+}
+
+priv fn draw_step_badge(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    let cx: f32 = ann.x0.to_f32()
+    let cy: f32 = ann.y0.to_f32()
+    let rad: f32 = std.num.max<f32>(15.0f32, ann.stroke_width.to_f32() * 3.0f32 + 9.0f32)
+    let pad: i32 = std.f32.ceil(rad + 5.0f32).to_i32()
+    let min_x: i32 = std.num.max<i32>(0, ann.x0 - pad)
+    let max_x: i32 = std.num.min<i32>(w.to_i32() - 1, ann.x0 + pad)
+    let min_y: i32 = std.num.max<i32>(0, ann.y0 - pad)
+    let max_y: i32 = std.num.min<i32>(h.to_i32() - 1, ann.y0 + pad)
+
+    let shadow: Rgba = rgba(0u8, 0u8, 0u8, 120u8)
+    let white: Rgba = rgb(255u8, 255u8, 255u8)
+
+    let py: i32 = min_y
+    while py <= max_y {
+        let px: i32 = min_x
+        while px <= max_x {
+            let sd: f32 = std.f32.sqrt((px.to_f32() - (cx + 1.5f32)) * (px.to_f32() - (cx + 1.5f32)) + (py.to_f32() - (cy + 2.5f32)) * (py.to_f32() - (cy + 2.5f32)))
+            let scov: f32 = std.num.clamp<f32>(rad + 2.0f32 - sd, 0.0f32, 1.0f32)
+            if scov > 0.0f32 {
+                blend_pixel(mut buf, w, h, px, py, shadow, scov)
+            }
+            let d: f32 = std.f32.sqrt((px.to_f32() - cx) * (px.to_f32() - cx) + (py.to_f32() - cy) * (py.to_f32() - cy))
+            let outer_cov: f32 = std.num.clamp<f32>(rad + 1.5f32 - d, 0.0f32, 1.0f32)
+            if outer_cov > 0.0f32 {
+                blend_pixel(mut buf, w, h, px, py, white, outer_cov)
+            }
+            let inner_cov: f32 = std.num.clamp<f32>(rad - 1.0f32 - d, 0.0f32, 1.0f32)
+            if inner_cov > 0.0f32 {
+                blend_pixel(mut buf, w, h, px, py, ann.color, inner_cov)
+            }
+            px += 1
+        }
+        py += 1
+    }
+
+    let num_str: str = "${ann.step_num}"
+    let sc: i32 = if rad >= 20.0f32 { 3 } else { 2 }
+    let tw: i32 = (std.bytes.of_str(num_str).len().to_i32() * 6 - 1) * sc
+    let th: i32 = 7 * sc
+    draw_bitmap_text(mut buf, w, h, num_str, ann.x0 - tw / 2, ann.y0 - th / 2, sc, white)
+}
+
+priv fn draw_text_callout(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    if ann.text.is_empty() {
+        return
+    }
+    let sc: i32 = std.num.clamp<i32>((ann.stroke_width / 2u32 + 2u32).to_i32(), 2, 5)
+    let n_chars: i32 = std.bytes.of_str(ann.text).len().to_i32()
+    let tw: i32 = std.num.max<i32>(1, (n_chars * 6 - 1) * sc)
+    let th: i32 = 7 * sc
+    let pad_x: i32 = 10
+    let pad_y: i32 = 7
+
+    let box_bg: Annotation = Annotation {
+        tool: .FilledRect,
+        x0: ann.x0 - pad_x,
+        y0: ann.y0 - pad_y,
+        x1: ann.x0 + tw + pad_x,
+        y1: ann.y0 + th + pad_y,
+        color: rgba(14u8, 14u8, 20u8, 224u8),
+        stroke_width: 2u32,
+        points: [],
+        text: "",
+        step_num: 0u32,
+        intensity: 0u32,
+    }
+    draw_rect_filled(mut buf, w, h, box_bg)
+
+    let box_border: Annotation = Annotation {
+        tool: .Rectangle,
+        x0: ann.x0 - pad_x,
+        y0: ann.y0 - pad_y,
+        x1: ann.x0 + tw + pad_x,
+        y1: ann.y0 + th + pad_y,
+        color: ann.color,
+        stroke_width: 2u32,
+        points: [],
+        text: "",
+        step_num: 0u32,
+        intensity: 0u32,
+    }
+    draw_rect_stroke(mut buf, w, h, box_border)
+    draw_bitmap_text(mut buf, w, h, ann.text, ann.x0, ann.y0, sc, rgb(250u8, 250u8, 255u8))
+}
+
+/// Renders the entire `EditorDoc` (base screenshot + all annotations in order) into a fresh RGBA8 buffer.
+pub fn composite_document(doc: EditorDoc) -> Vec<u8> {
+    if !doc.has_image() {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(doc.base_rgba.len())
+    let i: u64 = 0u64
+    while i < doc.base_rgba.len() {
+        out.push(doc.base_rgba[i])
+        i += 1u64
+    }
+
+    let w: u32 = doc.base_w
+    let h: u32 = doc.base_h
+    let n: u64 = out.len()
+    for ann in doc.annotations {
+        match ann.tool {
+            .Pixelate => apply_pixelate(mut out.items.slice_mut(0u64, n), w, h, ann),
+            .Blur => apply_blur(mut out.items.slice_mut(0u64, n), w, h, ann),
+            .Highlight => draw_highlight(mut out.items.slice_mut(0u64, n), w, h, ann),
+            .FilledRect => draw_rect_filled(mut out.items.slice_mut(0u64, n), w, h, ann),
+            .Rectangle => draw_rect_stroke(mut out.items.slice_mut(0u64, n), w, h, ann),
+            .Ellipse => draw_ellipse_stroke(mut out.items.slice_mut(0u64, n), w, h, ann),
+            .Line => {
+                let rad: f32 = std.num.max<f32>(1.2f32, ann.stroke_width.to_f32() * 0.5f32)
+                draw_capsule_aa(mut out.items.slice_mut(0u64, n), w, h, ann.x0.to_f32(), ann.y0.to_f32(), ann.x1.to_f32(), ann.y1.to_f32(), rad, ann.color)
+            },
+            .Arrow => draw_arrow(mut out.items.slice_mut(0u64, n), w, h, ann),
+            .Freehand => draw_freehand(mut out.items.slice_mut(0u64, n), w, h, ann),
+            .StepBadge => draw_step_badge(mut out.items.slice_mut(0u64, n), w, h, ann),
+            .Text => draw_text_callout(mut out.items.slice_mut(0u64, n), w, h, ann),
+            .Crop => {},
+        }
+    }
+    out
+}

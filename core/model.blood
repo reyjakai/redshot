@@ -1,0 +1,573 @@
+namespace redshot_core
+
+// ============================================================================
+// Redshot Core Domain Model, Editor Document, Undo/Redo & Config
+// ============================================================================
+
+pub const APP_VERSION: str = "0.1.0"
+pub const APP_NAME: str = "Redshot"
+
+@derive(Copy, Eq, std.Json)
+pub enum CaptureMode {
+    Region
+    Window
+    FullScreen
+    LastRegion
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum PostCaptureAction {
+    AskPopup
+    OpenEditor
+    CopyClipboard
+    QuickSave
+    CopyAndSave
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Tool {
+    Arrow
+    Rectangle
+    FilledRect
+    Ellipse
+    Line
+    Highlight
+    Freehand
+    StepBadge
+    Blur
+    Pixelate
+    Text
+    Crop
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Rgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+    Rgba { r: r, g: g, b: b, a: a }
+}
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+    Rgba { r: r, g: g, b: b, a: 255u8 }
+}
+
+pub fn palette_colors() -> Vec<Rgba> {
+    [
+        rgb(255u8, 24u8, 64u8),   // Redshot Crimson
+        rgb(239u8, 68u8, 68u8),   // Red
+        rgb(249u8, 115u8, 22u8),  // Orange
+        rgb(250u8, 204u8, 21u8),  // Yellow (classic highlighter)
+        rgb(34u8, 197u8, 94u8),   // Green
+        rgb(6u8, 182u8, 212u8),   // Cyan
+        rgb(59u8, 130u8, 246u8),  // Blue
+        rgb(168u8, 85u8, 247u8),  // Purple
+        rgb(248u8, 250u8, 252u8), // White
+        rgb(15u8, 15u8, 20u8),    // Black
+    ]
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Pt {
+    pub x: i32
+    pub y: i32
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct RectI {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn RectI.from_points(x0: i32, y0: i32, x1: i32, y1: i32) -> RectI {
+    let lx: i32 = if x0 < x1 { x0 } else { x1 }
+    let ty: i32 = if y0 < y1 { y0 } else { y1 }
+    let rx: i32 = if x0 > x1 { x0 } else { x1 }
+    let by: i32 = if y0 > y1 { y0 } else { y1 }
+    RectI { x: lx, y: ty, w: rx - lx, h: by - ty }
+}
+
+pub fn RectI.clamp_to(r: RectI, max_w: u32, max_h: u32) -> RectI {
+    let mw: i32 = max_w.to_i32()
+    let mh: i32 = max_h.to_i32()
+    if mw <= 0 || mh <= 0 {
+        return RectI { x: 0, y: 0, w: 0, h: 0 }
+    }
+    let x0: i32 = std.num.clamp<i32>(r.x, 0, mw)
+    let y0: i32 = std.num.clamp<i32>(r.y, 0, mh)
+    let x1: i32 = std.num.clamp<i32>(r.x + r.w, 0, mw)
+    let y1: i32 = std.num.clamp<i32>(r.y + r.h, 0, mh)
+    RectI {
+        x: x0,
+        y: y0,
+        w: if x1 > x0 { x1 - x0 } else { 0 },
+        h: if y1 > y0 { y1 - y0 } else { 0 },
+    }
+}
+
+pub fn RectI.is_empty(r: RectI) -> bool {
+    r.w <= 0 || r.h <= 0
+}
+
+pub struct Annotation {
+    pub tool: Tool
+    pub x0: i32
+    pub y0: i32
+    pub x1: i32
+    pub y1: i32
+    pub color: Rgba
+    pub stroke_width: u32
+    pub points: Vec<Pt>
+    pub text: str
+    pub step_num: u32
+    pub intensity: u32
+}
+
+pub fn Annotation.duplicate(a: Annotation) -> Annotation {
+    let pts: Vec<Pt> = []
+    for p in a.points {
+        pts.push(p)
+    }
+    Annotation {
+        tool: a.tool,
+        x0: a.x0,
+        y0: a.y0,
+        x1: a.x1,
+        y1: a.y1,
+        color: a.color,
+        stroke_width: a.stroke_width,
+        points: move pts,
+        text: a.text.clone(),
+        step_num: a.step_num,
+        intensity: a.intensity,
+    }
+}
+
+pub fn Annotation.translate(a: Annotation, dx: i32, dy: i32) -> Annotation {
+    let pts: Vec<Pt> = []
+    for p in a.points {
+        pts.push(Pt { x: p.x + dx, y: p.y + dy })
+    }
+    Annotation {
+        tool: a.tool,
+        x0: a.x0 + dx,
+        y0: a.y0 + dy,
+        x1: a.x1 + dx,
+        y1: a.y1 + dy,
+        color: a.color,
+        stroke_width: a.stroke_width,
+        points: move pts,
+        text: a.text.clone(),
+        step_num: a.step_num,
+        intensity: a.intensity,
+    }
+}
+
+pub struct DocSnapshot {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+    pub annotations: Vec<Annotation>
+    pub next_step_num: u32
+}
+
+priv fn clone_annotations(list: [Annotation]) -> Vec<Annotation> {
+    let out: Vec<Annotation> = []
+    for a in list {
+        out.push(a.duplicate())
+    }
+    out
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+pub struct EditorDoc {
+    pub base_w: u32
+    pub base_h: u32
+    pub base_rgba: Vec<u8>
+    pub annotations: Vec<Annotation>
+    pub undo_stack: Vec<DocSnapshot>
+    pub redo_stack: Vec<DocSnapshot>
+    pub next_step_num: u32
+    pub source_title: str
+    pub dirty: bool
+}
+
+pub fn EditorDoc.empty() -> EditorDoc {
+    EditorDoc {
+        base_w: 0u32,
+        base_h: 0u32,
+        base_rgba: [],
+        annotations: [],
+        undo_stack: [],
+        redo_stack: [],
+        next_step_num: 1u32,
+        source_title: "",
+        dirty: false,
+    }
+}
+
+pub fn EditorDoc.from_capture(w: u32, h: u32, move rgba: Vec<u8>, title: str) -> EditorDoc {
+    EditorDoc {
+        base_w: w,
+        base_h: h,
+        base_rgba: move rgba,
+        annotations: [],
+        undo_stack: [],
+        redo_stack: [],
+        next_step_num: 1u32,
+        source_title: title.clone(),
+        dirty: true,
+    }
+}
+
+pub fn EditorDoc.has_image(doc: EditorDoc) -> bool {
+    doc.base_w > 0u32 && doc.base_h > 0u32 && doc.base_rgba.len() >= doc.base_w.to_u64() * doc.base_h.to_u64() * 4u64
+}
+
+pub fn EditorDoc.can_undo(doc: EditorDoc) -> bool {
+    !doc.undo_stack.is_empty()
+}
+
+pub fn EditorDoc.can_redo(doc: EditorDoc) -> bool {
+    !doc.redo_stack.is_empty()
+}
+
+priv fn EditorDoc.make_snapshot(doc: EditorDoc) -> DocSnapshot {
+    DocSnapshot {
+        w: doc.base_w,
+        h: doc.base_h,
+        rgba: clone_bytes(doc.base_rgba.view_of()),
+        annotations: clone_annotations(doc.annotations.view_of()),
+        next_step_num: doc.next_step_num,
+    }
+}
+
+priv fn EditorDoc.push_undo(mut doc: EditorDoc) {
+    // Cap history at 24 snapshots to keep memory bounded even on 4K captures
+    if doc.undo_stack.len() >= 24u64 {
+        let _: bool = try {
+            let _ = doc.undo_stack.remove(0u64)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+    }
+    let snap: DocSnapshot = doc.make_snapshot()
+    doc.undo_stack.push(move snap)
+    doc.redo_stack.clear()
+}
+
+pub fn EditorDoc.add_annotation(mut doc: EditorDoc, move ann: Annotation) {
+    doc.push_undo()
+    let is_step: bool = ann.tool == .StepBadge
+    doc.annotations.push(move ann)
+    if is_step {
+        doc.next_step_num += 1u32
+    }
+    doc.dirty = true
+}
+
+pub fn EditorDoc.clear_annotations(mut doc: EditorDoc) -> bool {
+    if doc.annotations.is_empty() {
+        return false
+    }
+    doc.push_undo()
+    doc.annotations.clear()
+    doc.next_step_num = 1u32
+    doc.dirty = true
+    true
+}
+
+pub fn EditorDoc.apply_crop(mut doc: EditorDoc, raw_rect: RectI) -> bool {
+    if !doc.has_image() {
+        return false
+    }
+    let r: RectI = raw_rect.clamp_to(doc.base_w, doc.base_h)
+    if r.w < 4 || r.h < 4 {
+        return false
+    }
+    if r.x == 0 && r.y == 0 && r.w.to_u32() == doc.base_w && r.h.to_u32() == doc.base_h {
+        return false
+    }
+    doc.push_undo()
+
+    let nw: u32 = r.w.to_u32()
+    let nh: u32 = r.h.to_u32()
+    let new_rgba: Vec<u8> = Vec.with_capacity(nw.to_u64() * nh.to_u64() * 4u64)
+    let src_stride: u64 = doc.base_w.to_u64() * 4u64
+    let mut_y: i32 = 0
+    while mut_y < r.h {
+        let sy: u64 = (r.y + mut_y).to_u64()
+        let row_base: u64 = sy * src_stride + r.x.to_u64() * 4u64
+        let row_bytes: u64 = nw.to_u64() * 4u64
+        let i: u64 = 0u64
+        while i < row_bytes {
+            new_rgba.push(doc.base_rgba[row_base + i])
+            i += 1u64
+        }
+        mut_y += 1
+    }
+
+    let shifted: Vec<Annotation> = []
+    for a in doc.annotations {
+        shifted.push(a.translate(-r.x, -r.y))
+    }
+
+    doc.base_w = nw
+    doc.base_h = nh
+    doc.base_rgba = move new_rgba
+    doc.annotations = move shifted
+    doc.dirty = true
+    true
+}
+
+pub fn EditorDoc.undo(mut doc: EditorDoc) -> bool {
+    let prev_opt: Option<DocSnapshot> = try {
+        .Some(doc.undo_stack.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(prev) = move prev_opt else {
+        return false
+    }
+    let cur: DocSnapshot = doc.make_snapshot()
+    doc.redo_stack.push(move cur)
+    doc.base_w = prev.w
+    doc.base_h = prev.h
+    doc.base_rgba = move prev.rgba
+    doc.annotations = move prev.annotations
+    doc.next_step_num = prev.next_step_num
+    doc.dirty = true
+    true
+}
+
+pub fn EditorDoc.redo(mut doc: EditorDoc) -> bool {
+    let next_opt: Option<DocSnapshot> = try {
+        .Some(doc.redo_stack.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(next) = move next_opt else {
+        return false
+    }
+    let cur: DocSnapshot = doc.make_snapshot()
+    doc.undo_stack.push(move cur)
+    doc.base_w = next.w
+    doc.base_h = next.h
+    doc.base_rgba = move next.rgba
+    doc.annotations = move next.annotations
+    doc.next_step_num = next.next_step_num
+    doc.dirty = true
+    true
+}
+
+// ============================================================================
+// Persistent Configuration & Filename Formatting
+// ============================================================================
+
+@derive(std.Json)
+pub struct AppConfig {
+    pub save_dir: str
+    pub default_format: str
+    pub jpeg_quality: u32
+    pub post_action: str
+    pub include_cursor: bool
+    pub play_sound: bool
+    pub start_with_windows: bool
+    pub minimize_to_tray: bool
+    pub last_region_valid: bool
+    pub last_rx: i32
+    pub last_ry: i32
+    pub last_rw: i32
+    pub last_rh: i32
+    pub window_has_placement: bool
+    pub window_x: i32
+    pub window_y: i32
+    pub window_w: i32
+    pub window_h: i32
+    pub window_maximized: bool
+}
+
+pub fn AppConfig.default_for(pictures_dir: str) -> AppConfig {
+    let dir: str = if pictures_dir.is_empty() {
+        "Screenshots"
+    } else {
+        "${pictures_dir}\\Redshot"
+    }
+    AppConfig {
+        save_dir: dir,
+        default_format: "png",
+        jpeg_quality: 92u32,
+        post_action: "ask",
+        include_cursor: false,
+        play_sound: true,
+        start_with_windows: false,
+        minimize_to_tray: true,
+        last_region_valid: false,
+        last_rx: 0,
+        last_ry: 0,
+        last_rw: 0,
+        last_rh: 0,
+        window_has_placement: false,
+        window_x: 0,
+        window_y: 0,
+        window_w: 1180,
+        window_h: 760,
+        window_maximized: false,
+    }
+}
+
+pub fn AppConfig.duplicate(c: AppConfig) -> AppConfig {
+    AppConfig {
+        save_dir: c.save_dir.clone(),
+        default_format: c.default_format.clone(),
+        jpeg_quality: c.jpeg_quality,
+        post_action: c.post_action.clone(),
+        include_cursor: c.include_cursor,
+        play_sound: c.play_sound,
+        start_with_windows: c.start_with_windows,
+        minimize_to_tray: c.minimize_to_tray,
+        last_region_valid: c.last_region_valid,
+        last_rx: c.last_rx,
+        last_ry: c.last_ry,
+        last_rw: c.last_rw,
+        last_rh: c.last_rh,
+        window_has_placement: c.window_has_placement,
+        window_x: c.window_x,
+        window_y: c.window_y,
+        window_w: c.window_w,
+        window_h: c.window_h,
+        window_maximized: c.window_maximized,
+    }
+}
+
+pub fn parse_post_action(s: str) -> PostCaptureAction {
+    if s == "editor" {
+        .OpenEditor
+    } else if s == "clipboard" {
+        .CopyClipboard
+    } else if s == "save" {
+        .QuickSave
+    } else if s == "copy_save" {
+        .CopyAndSave
+    } else {
+        .AskPopup
+    }
+}
+
+pub fn post_action_id(a: PostCaptureAction) -> str {
+    match a {
+        .AskPopup => "ask",
+        .OpenEditor => "editor",
+        .CopyClipboard => "clipboard",
+        .QuickSave => "save",
+        .CopyAndSave => "copy_save",
+    }
+}
+
+pub fn post_action_label(a: PostCaptureAction) -> str {
+    match a {
+        .AskPopup => "Ask (Popup Menu)",
+        .OpenEditor => "Open in Editor",
+        .CopyClipboard => "Copy to Clipboard",
+        .QuickSave => "Quick Save PNG",
+        .CopyAndSave => "Copy + Quick Save",
+    }
+}
+
+priv fn pad2(v: i64) -> str {
+    if v < 10 {
+        "0${v}"
+    } else {
+        "${v}"
+    }
+}
+
+/// Converts local Unix seconds into YYYY-MM-DD_HH-MM-SS (Howard Hinnant civil algorithm).
+pub fn format_timestamp_slug(local_unix_secs: u64) -> str {
+    let secs: i64 = local_unix_secs.to_i64()
+    let days: i64 = secs / 86400
+    let rem: i64 = secs % 86400
+    let hh: i64 = rem / 3600
+    let mm: i64 = (rem % 3600) / 60
+    let ss: i64 = rem % 60
+
+    let z: i64 = days + 719468
+    let era: i64 = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = mp + (if mp < 10 { 3 } else { -9 })
+    let year: i64 = y + (if m <= 2 { 1 } else { 0 })
+
+    "${year}-${pad2(m)}-${pad2(d)}_${pad2(hh)}-${pad2(mm)}-${pad2(ss)}"
+}
+
+/// Sanitizes a window title for safe Windows filenames (max 36 chars).
+pub fn sanitize_title_slug(raw: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let prev_dash: bool = true
+    let i: u64 = 0u64
+    while i < bytes.len() && out.len() < 36u64 {
+        let b: u8 = bytes[i]
+        let is_alnum: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+        if is_alnum {
+            out.push(b)
+            prev_dash = false
+        } else if !prev_dash && (b == 32u8 || b == 45u8 || b == 95u8) {
+            out.push(45u8)
+            prev_dash = true
+        }
+        i += 1u64
+    }
+    while !out.is_empty() && out[out.len() - 1u64] == 45u8 {
+        let popped: bool = try {
+            let _ = out.pop()?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+        if !popped {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn format_capture_filename(local_unix_secs: u64, title: str, ext: str) -> str {
+    let ts: str = format_timestamp_slug(local_unix_secs)
+    let clean_ext: str = if ext == "jpg" || ext == "jpeg" {
+        "jpg"
+    } else if ext == "bmp" {
+        "bmp"
+    } else {
+        "png"
+    }
+    let slug: str = sanitize_title_slug(title)
+    if slug.is_empty() {
+        "redshot_${ts}.${clean_ext}"
+    } else {
+        "redshot_${ts}_${slug}.${clean_ext}"
+    }
+}

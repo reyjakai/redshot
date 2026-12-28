@@ -1,0 +1,800 @@
+namespace redshot_app
+
+// ============================================================================
+// Redshot Native D3D12 + DirectWrite UI Views (Editor, Tool Rail & Settings)
+// ============================================================================
+
+priv const FULL_CIRCLE_RAD: f32 = 6.2831855f32
+
+pub fn text_draft_input_id() -> ui.Id {
+    ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("props_wrap")
+        .child("props_bar")
+        .child("props_left")
+        .child("text_draft_input")
+}
+
+priv fn draw_top_bar(mut v: ui.View<Msg>, s: AppState) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_bg_surface()),
+        pad: ui.Insets.xy(14.0, 8.0),
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(c_border_subtle()) })
+
+    v.col("top_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("top_bar", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 50.0 },
+            align: .Center,
+            justify: .SpaceBetween,
+            gap: 10.0,
+            style: bar_st,
+        }) { mut v =>
+            // Left: Brand + Capture Triggers
+            v.row("top_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let badge_st = v.style(ui.Style {
+                    bg: .Some(c_accent()),
+                    radius: 7.0,
+                })
+                v.row("logo_badge", ui.Box {
+                    w: .Fixed { pt: 28.0 },
+                    h: .Fixed { pt: 28.0 },
+                    align: .Center,
+                    justify: .Center,
+                    style: badge_st,
+                }) { mut v =>
+                    v.canvas_static("reticle_ico", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+                        let st = ui.canvas.StrokeStyle { width: 1.8, ink: c_text_primary(), caps: ui.CAP_ROUND }
+                        c.line(ui.canvas.Pt.new(2.0, 5.5), ui.canvas.Pt.new(2.0, 2.0), st)
+                        c.line(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(5.5, 2.0), st)
+                        c.line(ui.canvas.Pt.new(10.5, 2.0), ui.canvas.Pt.new(14.0, 2.0), st)
+                        c.line(ui.canvas.Pt.new(14.0, 2.0), ui.canvas.Pt.new(14.0, 5.5), st)
+                        c.line(ui.canvas.Pt.new(14.0, 10.5), ui.canvas.Pt.new(14.0, 14.0), st)
+                        c.line(ui.canvas.Pt.new(14.0, 14.0), ui.canvas.Pt.new(10.5, 14.0), st)
+                        c.line(ui.canvas.Pt.new(5.5, 14.0), ui.canvas.Pt.new(2.0, 14.0), st)
+                        c.line(ui.canvas.Pt.new(2.0, 14.0), ui.canvas.Pt.new(2.0, 10.5), st)
+                        c.arc(ui.canvas.Pt.new(8.0, 8.0), 2.5, 0.0, FULL_CIRCLE_RAD, st)
+                    }
+                }
+                let brand_st = v.style(ui.Style { color: .Some(c_text_primary()), font: f_brand() })
+                v.text("brand", "Redshot", brand_st)
+
+                v.rect("div1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep_st })
+
+                let cap_primary = v.style(ui.Style {
+                    bg: .Some(c_accent()),
+                    hover_bg: .Some(c_accent_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(11.0, 6.0),
+                    color: .Some(c_text_primary()),
+                    font: f_small_bold(),
+                })
+                let cap_btn = v.style(ui.Style {
+                    bg: .Some(c_bg_elevated()),
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(10.0, 6.0),
+                    color: .Some(c_text_secondary()),
+                    font: f_small(),
+                })
+                v.button_styled("btn_cap_reg", "Region", cap_primary, .CaptureRegion)
+                v.button_styled("btn_cap_win", "Window", cap_btn, .CaptureWindow)
+                v.button_styled("btn_cap_full", "Full", cap_btn, .CaptureFullScreen)
+                if s.config.last_region_valid {
+                    v.button_styled("btn_cap_last", "Last", cap_btn, .CaptureLastRegion)
+                }
+            }
+
+            // Center: Export & History
+            v.row("top_mid", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                let has_img: bool = s.doc.has_image()
+                let act_st = v.style(ui.Style {
+                    bg: .Some(if has_img { c_bg_elevated() } else { c_bg_surface() }),
+                    hover_bg: .Some(c_bg_hover()),
+                    border: .Some(c_border_subtle()),
+                    border_w: 1.0,
+                    radius: 6.0,
+                    pad: ui.Insets.xy(10.0, 6.0),
+                    color: .Some(if has_img { c_text_primary() } else { c_text_muted() }),
+                    font: f_small_bold(),
+                })
+                let hist_st = v.style(ui.Style {
+                    bg: .Some(c_bg_elevated()),
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(9.0, 6.0),
+                    color: .Some(c_text_secondary()),
+                    font: f_small(),
+                })
+                v.button_styled("btn_copy", "Copy", act_st, .CopyToClipboard)
+                v.button_styled("btn_qsave", "Quick Save", act_st, .QuickSave)
+                v.button_styled("btn_saveas", "Save As...", hist_st, .SaveAs)
+
+                v.rect("div2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 22.0 }, style: sep_st })
+
+                v.button_styled("btn_undo", "Undo", hist_st, .Undo)
+                v.button_styled("btn_redo", "Redo", hist_st, .Redo)
+                if !s.doc.annotations.is_empty() {
+                    v.button_styled("btn_clear", "Clear", hist_st, .ClearAnnotations)
+                }
+            }
+
+            // Right: Folder, Settings, Tray
+            v.row("top_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                let util_st = v.style(ui.Style {
+                    bg: .Some(c_bg_elevated()),
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(10.0, 6.0),
+                    color: .Some(c_text_secondary()),
+                    font: f_small(),
+                })
+                let set_st = v.style(ui.Style {
+                    bg: .Some(if s.show_settings { c_accent_soft() } else { c_bg_elevated() }),
+                    hover_bg: .Some(c_bg_hover()),
+                    border: .Some(if s.show_settings { c_accent() } else { c_border_subtle() }),
+                    border_w: 1.0,
+                    radius: 6.0,
+                    pad: ui.Insets.xy(10.0, 6.0),
+                    color: .Some(if s.show_settings { c_text_primary() } else { c_text_secondary() }),
+                    font: f_small_bold(),
+                })
+                v.button_styled("btn_folder", "Folder", util_st, .OpenSaveFolder)
+                v.button_styled("btn_settings", "Settings", set_st, .ToggleSettings)
+                v.button_styled("btn_tray", "Tray", util_st, .HideToTray)
+            }
+        }
+        v.rect("top_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+    }
+}
+
+priv fn draw_props_bar(mut v: ui.View<Msg>, s: AppState) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_bg_base()),
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(c_border_subtle()) })
+    let lbl_st = v.style(ui.Style { color: .Some(c_text_muted()), font: f_micro() })
+
+    v.col("props_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("props_bar", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 42.0 },
+            align: .Center,
+            justify: .SpaceBetween,
+            gap: 12.0,
+            style: bar_st,
+        }) { mut v =>
+            // Left: Color Swatches + Stroke Size / Censor Strength / Text Draft
+            v.row("props_left", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("lbl_col", "COLOR", lbl_st)
+                let pal: Vec<redshot_core.Rgba> = redshot_core.palette_colors()
+                v.row("swatches", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    let idx: u64 = 0u64
+                    while idx < pal.len() {
+                        let c: redshot_core.Rgba = pal[idx]
+                        let active: bool = c == s.color
+                        let sw_st = v.style(ui.Style {
+                            bg: .Some(rgba_to_ui(c)),
+                            border: .Some(if active { c_text_primary() } else { c_border_strong() }),
+                            border_w: if active { 2.0 } else { 1.0 },
+                            corners: .Circle,
+                        })
+                        v.row("sw_${idx}", ui.Box {
+                            w: .Fixed { pt: if active { 22.0 } else { 18.0 } },
+                            h: .Fixed { pt: if active { 22.0 } else { 18.0 } },
+                            style: sw_st,
+                        }) { mut v =>
+                            v.on_click(.SelectColor { color: c })
+                        }
+                        idx += 1u64
+                    }
+                }
+
+                v.rect("pdiv1", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep_st })
+
+                if s.tool == .Blur || s.tool == .Pixelate {
+                    v.text("lbl_str", "STRENGTH", lbl_st)
+                    let levels: Vec<(str, u32)> = [("Light", 8u32), ("Med", 12u32), ("Heavy", 20u32)]
+                    for (name, val) in levels {
+                        let on: bool = s.censor_strength == val
+                        let b_st = v.style(ui.Style {
+                            bg: .Some(if on { c_accent_soft() } else { c_bg_elevated() }),
+                            hover_bg: .Some(c_bg_hover()),
+                            border: .Some(if on { c_accent() } else { c_border_subtle() }),
+                            border_w: 1.0,
+                            radius: 5.0,
+                            pad: ui.Insets.xy(8.0, 4.0),
+                            color: .Some(if on { c_text_primary() } else { c_text_secondary() }),
+                            font: f_micro(),
+                        })
+                        v.button_styled("str_${val}", name, b_st, .SetCensorStrength { strength: val })
+                    }
+                } else {
+                    v.text("lbl_sz", "SIZE", lbl_st)
+                    let widths: Vec<u32> = [2u32, 4u32, 6u32, 10u32]
+                    for wv in widths {
+                        let on: bool = s.stroke_width == wv
+                        let b_st = v.style(ui.Style {
+                            bg: .Some(if on { c_accent_soft() } else { c_bg_elevated() }),
+                            hover_bg: .Some(c_bg_hover()),
+                            border: .Some(if on { c_accent() } else { c_border_subtle() }),
+                            border_w: 1.0,
+                            radius: 5.0,
+                            pad: ui.Insets.xy(8.0, 4.0),
+                            color: .Some(if on { c_text_primary() } else { c_text_secondary() }),
+                            font: f_micro(),
+                        })
+                        v.button_styled("sz_${wv}", "${wv}px", b_st, .SetStrokeWidth { width: wv })
+                    }
+                }
+
+                if s.tool == .Text {
+                    v.rect("pdiv2", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: sep_st })
+                    let tf_st = v.style(ui.Style {
+                        bg: .Some(c_bg_surface()),
+                        border: .Some(if s.text_focused { c_accent() } else { c_border_strong() }),
+                        border_w: 1.0,
+                        radius: 5.0,
+                        pad: ui.Insets.xy(8.0, 4.0),
+                        color: .Some(c_text_primary()),
+                        caret_ink: .Some(c_accent()),
+                        font: f_small(),
+                    })
+                    v.field(
+                        "text_draft_input",
+                        "Type callout text then click image...",
+                        s.text_draft,
+                        ui.FieldSpec {
+                            w: .Fixed { pt: 220.0 },
+                            h: .Fixed { pt: 28.0 },
+                            style: tf_st,
+                        },
+                        { move txt => Msg.SetTextDraft { text: move txt } },
+                    )
+                }
+            }
+
+            // Right: Dimensions + Zoom Controls
+            v.row("props_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if s.doc.has_image() {
+                    let dim_st = v.style(ui.Style { color: .Some(c_text_secondary()), font: f_mono() })
+                    v.text("dims", "${s.doc.base_w} x ${s.doc.base_h}", dim_st)
+                }
+                let z_st = v.style(ui.Style {
+                    bg: .Some(c_bg_elevated()),
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 5.0,
+                    pad: ui.Insets.xy(7.0, 4.0),
+                    color: .Some(c_text_secondary()),
+                    font: f_micro(),
+                })
+                let zfit_st = v.style(ui.Style {
+                    bg: .Some(if s.zoom_fit { c_accent_soft() } else { c_bg_elevated() }),
+                    hover_bg: .Some(c_bg_hover()),
+                    border: .Some(if s.zoom_fit { c_accent() } else { c_border_subtle() }),
+                    border_w: 1.0,
+                    radius: 5.0,
+                    pad: ui.Insets.xy(8.0, 4.0),
+                    color: .Some(if s.zoom_fit { c_text_primary() } else { c_text_secondary() }),
+                    font: f_micro(),
+                })
+                v.button_styled("z_out", "-", z_st, .ZoomOut)
+                v.button_styled("z_fit", "Fit", zfit_st, .ZoomFit)
+                v.button_styled("z_100", "100%", z_st, .Zoom100)
+                v.button_styled("z_in", "+", z_st, .ZoomIn)
+            }
+        }
+        v.rect("props_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+    }
+}
+
+priv fn draw_tool_btn(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    key: str,
+    tool: redshot_core.Tool,
+    glyph: str,
+    label: str,
+) {
+    let active: bool = s.tool == tool
+    let box_st = v.style(ui.Style {
+        bg: .Some(if active { c_accent_soft() } else { c_bg_surface() }),
+        hover_bg: .Some(c_bg_hover()),
+        border: .Some(if active { c_accent() } else { c_bg_surface() }),
+        border_w: 1.0,
+        radius: 7.0,
+        pad: ui.Insets.xy(4.0, 5.0),
+    })
+    let g_st = v.style(ui.Style {
+        color: .Some(if active { c_accent_hover() } else { c_text_primary() }),
+        font: f_icon(),
+        text_align: .Some(.Center),
+    })
+    let l_st = v.style(ui.Style {
+        color: .Some(if active { c_text_primary() } else { c_text_muted() }),
+        font: f_micro_xs(),
+        text_align: .Some(.Center),
+    })
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 1.0,
+        align: .Center,
+        style: box_st,
+    }) { mut v =>
+        v.on_click(.SelectTool { tool: tool })
+        v.text("g", glyph, g_st)
+        v.text("l", label, l_st)
+    }
+}
+
+priv fn draw_tool_rail(mut v: ui.View<Msg>, s: AppState) {
+    let rail_st = v.style(ui.Style {
+        bg: .Some(c_bg_surface()),
+        pad: ui.Insets.all(6.0),
+    })
+    let sep_st = v.style(ui.Style { bg: .Some(c_border_subtle()) })
+
+    v.row("rail_wrap", ui.Box { w: .Fixed { pt: 68.0 }, h: .Fill }) { mut v =>
+        v.col("tool_rail", ui.Box {
+            w: .Fixed { pt: 67.0 },
+            h: .Fill,
+            gap: 4.0,
+            style: rail_st,
+        }) { mut v =>
+            draw_tool_btn(mut v, s, "t_arrow", .Arrow, "↗", "Arrow")
+            draw_tool_btn(mut v, s, "t_rect", .Rectangle, "▢", "Rect")
+            draw_tool_btn(mut v, s, "t_fill", .FilledRect, "■", "Box")
+            draw_tool_btn(mut v, s, "t_ell", .Ellipse, "◯", "Oval")
+            draw_tool_btn(mut v, s, "t_line", .Line, "╱", "Line")
+            draw_tool_btn(mut v, s, "t_hi", .Highlight, "▬", "Mark")
+            draw_tool_btn(mut v, s, "t_free", .Freehand, "✎", "Draw")
+            draw_tool_btn(mut v, s, "t_step", .StepBadge, "①", "Step")
+            draw_tool_btn(mut v, s, "t_blur", .Blur, "░", "Blur")
+            draw_tool_btn(mut v, s, "t_pix", .Pixelate, "▦", "Pixel")
+            draw_tool_btn(mut v, s, "t_txt", .Text, "T", "Text")
+            draw_tool_btn(mut v, s, "t_crop", .Crop, "⌌", "Crop")
+        }
+        v.rect("rail_sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: sep_st })
+    }
+}
+
+priv fn compute_display_size(s: AppState) -> (f32, f32, f32) {
+    let iw: f32 = std.num.max<f32>(1.0f32, s.rendered_w.to_f32())
+    let ih: f32 = std.num.max<f32>(1.0f32, s.rendered_h.to_f32())
+    let avail_w: f32 = std.num.max<f32>(200.0f32, s.viewport_w - 68.0f32 - 48.0f32)
+    let avail_h: f32 = std.num.max<f32>(160.0f32, s.viewport_h - 50.0f32 - 42.0f32 - 28.0f32 - 48.0f32)
+    let scale: f32 = if s.zoom_fit {
+        let sx: f32 = avail_w / iw
+        let sy: f32 = avail_h / ih
+        std.num.min<f32>(1.0f32, std.num.min<f32>(sx, sy))
+    } else {
+        s.zoom_scale
+    }
+    let sc: f32 = std.num.max<f32>(0.1f32, scale)
+    (iw * sc, ih * sc, sc)
+}
+
+priv fn draw_empty_launchpad(mut v: ui.View<Msg>, s: AppState) {
+    let title_st = v.style(ui.Style { color: .Some(c_text_primary()), font: f_title() })
+    let sub_st = v.style(ui.Style { color: .Some(c_text_secondary()), font: f_body() })
+    let muted_st = v.style(ui.Style { color: .Some(c_text_muted()), font: f_small() })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_bg_surface()),
+        hover_bg: .Some(c_bg_elevated()),
+        border: .Some(c_border_subtle()),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(18.0),
+    })
+    let card_primary = v.style(ui.Style {
+        bg: .Some(c_accent_soft()),
+        hover_bg: .Some(c_bg_elevated()),
+        border: .Some(c_accent()),
+        border_w: 1.0,
+        radius: 10.0,
+        pad: ui.Insets.all(18.0),
+    })
+    let ct_st = v.style(ui.Style { color: .Some(c_text_primary()), font: f_body_bold() })
+    let hk_st = v.style(ui.Style { color: .Some(c_accent_hover()), font: f_mono() })
+
+    v.col("empty_stage", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        gap: 20.0,
+        pad: ui.Insets.all(28.0),
+    }) { mut v =>
+        v.col("hero", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            v.text("h1", "Redshot", title_st)
+            v.text("h2", "Native Blood screenshot capture, quick popup & GPU annotation editor", sub_st)
+        }
+
+        v.row("cap_cards", ui.Box { w: .Hug, h: .Hug, gap: 14.0 }) { mut v =>
+            v.col("c_reg", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug, gap: 6.0, style: card_primary }) { mut v =>
+                v.on_click(.CaptureRegion)
+                v.text("t", "Capture Region", ct_st)
+                v.text("k", "PrintScreen / Ctrl+Alt+S", hk_st)
+                v.text("d", "Frozen screen, 8x loupe, window snap & hex copy", muted_st)
+            }
+            v.col("c_win", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                v.on_click(.CaptureWindow)
+                v.text("t", "Capture Window", ct_st)
+                v.text("k", "Alt + PrintScreen", hk_st)
+                v.text("d", "Clean DWM borderless active window capture", muted_st)
+            }
+            v.col("c_full", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+                v.on_click(.CaptureFullScreen)
+                v.text("t", "Capture Full Screen", ct_st)
+                v.text("k", "Ctrl + PrintScreen", hk_st)
+                v.text("d", "Captures all monitors in full DPI resolution", muted_st)
+            }
+        }
+
+        let mode_lbl: str = redshot_core.post_action_label(redshot_core.parse_post_action(s.config.post_action))
+        v.text("hint", "After capture: ${mode_lbl}   •   Save folder: ${s.config.save_dir}", muted_st)
+    }
+}
+
+priv fn draw_canvas_stage(mut v: ui.View<Msg>, s: AppState) {
+    let stage_st = v.style(ui.Style { bg: .Some(c_bg_stage()) })
+
+    v.col("stage", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: stage_st,
+    }) { mut v =>
+        if !s.doc.has_image() || s.canvas_img_id.is_none() {
+            draw_empty_launchpad(mut v, s)
+            return
+        }
+
+        let (disp_w, disp_h, scale): (f32, f32, f32) = compute_display_size(s)
+        let img_w: f32 = s.rendered_w.to_f32()
+        let img_h: f32 = s.rendered_h.to_f32()
+
+        let frame_st = v.style(ui.Style {
+            border: .Some(c_border_strong()),
+            border_w: 1.0,
+        })
+
+        let is_drag: bool = s.dragging
+        let tool: redshot_core.Tool = s.tool
+        let col: ui.Color = rgba_to_ui(s.color)
+        let sw_pt: f32 = std.num.max<f32>(1.5f32, s.stroke_width.to_f32() * scale)
+        let x0: f32 = s.drag_x0.to_f32() * scale
+        let y0: f32 = s.drag_y0.to_f32() * scale
+        let x1: f32 = s.drag_x1.to_f32() * scale
+        let y1: f32 = s.drag_y1.to_f32() * scale
+
+        v.stack("canvas_frame", ui.Box {
+            w: .Fixed { pt: disp_w },
+            h: .Fixed { pt: disp_h },
+            style: frame_st,
+        }) { mut v =>
+            v.image("shot_tex", ui.Size { w: disp_w, h: disp_h }, s.canvas_img_id)
+
+            // 60-144 FPS live GPU vector preview while dragging
+            v.canvas_static("live_overlay", ui.Size { w: disp_w, h: disp_h }) { mut c =>
+                if !is_drag {
+                    return
+                }
+                let stroke = ui.canvas.StrokeStyle { width: sw_pt, ink: col, caps: ui.CAP_ROUND }
+                match tool {
+                    .Arrow => {
+                        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), stroke)
+                        let dx: f32 = x1 - x0
+                        let dy: f32 = y1 - y0
+                        let dist: f32 = std.f32.sqrt(dx * dx + dy * dy)
+                        if dist > 4.0f32 {
+                            let ux: f32 = dx / dist
+                            let uy: f32 = dy / dist
+                            let px: f32 = -uy
+                            let py: f32 = ux
+                            let hl: f32 = std.num.min<f32>(dist * 0.45f32, sw_pt * 4.2f32 + 10.0f32)
+                            let hw: f32 = hl * 0.52f32
+                            let bx: f32 = x1 - ux * hl
+                            let by: f32 = y1 - uy * hl
+                            c.tri_solid(
+                                ui.canvas.Pt.new(x1, y1),
+                                ui.canvas.Pt.new(bx + px * hw, by + py * hw),
+                                ui.canvas.Pt.new(bx - px * hw, by - py * hw),
+                                col,
+                                0u32,
+                            )
+                        }
+                    },
+                    .Line => {
+                        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), stroke)
+                    },
+                    .Freehand => {
+                        let i: u64 = 1u64
+                        while i < s.drag_points.len() {
+                            let a: redshot_core.Pt = s.drag_points[i - 1u64]
+                            let b: redshot_core.Pt = s.drag_points[i]
+                            c.line(
+                                ui.canvas.Pt.new(a.x.to_f32() * scale, a.y.to_f32() * scale),
+                                ui.canvas.Pt.new(b.x.to_f32() * scale, b.y.to_f32() * scale),
+                                stroke,
+                            )
+                            i += 1u64
+                        }
+                    },
+                    .StepBadge => {
+                        let rad: f32 = std.num.max<f32>(12.0f32, sw_pt * 3.0f32 + 8.0f32)
+                        c.arc(ui.canvas.Pt.new(x1, y1), rad, 0.0, FULL_CIRCLE_RAD, stroke)
+                    },
+                    .Text => {
+                        let r_st = ui.canvas.StrokeStyle { width: 2.0f32, ink: col, caps: ui.CAP_ROUND }
+                        c.line(ui.canvas.Pt.new(x1 - 8.0f32, y1), ui.canvas.Pt.new(x1 + 8.0f32, y1), r_st)
+                        c.line(ui.canvas.Pt.new(x1, y1 - 8.0f32), ui.canvas.Pt.new(x1, y1 + 8.0f32), r_st)
+                    },
+                    _ => {
+                        // Rectangle, FilledRect, Ellipse, Highlight, Blur, Pixelate, Crop box preview
+                        let lx: f32 = std.num.min<f32>(x0, x1)
+                        let rx: f32 = std.num.max<f32>(x0, x1)
+                        let ty: f32 = std.num.min<f32>(y0, y1)
+                        let by: f32 = std.num.max<f32>(y0, y1)
+                        let box_col: ui.Color = if tool == .Crop {
+                            c_green()
+                        } else if tool == .Blur || tool == .Pixelate {
+                            c_amber()
+                        } else {
+                            col
+                        }
+                        let b_st = ui.canvas.StrokeStyle {
+                            width: if tool == .Crop || tool == .Blur || tool == .Pixelate { 2.0f32 } else { sw_pt },
+                            ink: box_col,
+                            caps: ui.CAP_ROUND,
+                        }
+                        c.line(ui.canvas.Pt.new(lx, ty), ui.canvas.Pt.new(rx, ty), b_st)
+                        c.line(ui.canvas.Pt.new(rx, ty), ui.canvas.Pt.new(rx, by), b_st)
+                        c.line(ui.canvas.Pt.new(rx, by), ui.canvas.Pt.new(lx, by), b_st)
+                        c.line(ui.canvas.Pt.new(lx, by), ui.canvas.Pt.new(lx, ty), b_st)
+                    },
+                }
+            }
+
+            v.on_drag { ev =>
+                let nx: f32 = if ev.rect.w > 1.0f32 { (ev.x - ev.rect.x) / ev.rect.w } else { 0.0f32 }
+                let ny: f32 = if ev.rect.h > 1.0f32 { (ev.y - ev.rect.y) / ev.rect.h } else { 0.0f32 }
+                let ix: i32 = std.f32.round(std.num.clamp<f32>(nx, 0.0f32, 1.0f32) * img_w).to_i32()
+                let iy: i32 = std.f32.round(std.num.clamp<f32>(ny, 0.0f32, 1.0f32) * img_h).to_i32()
+                match ev.kind {
+                    .Start => .Some(.CanvasDragStart { ix: ix, iy: iy }),
+                    .Move => .Some(.CanvasDragMove { ix: ix, iy: iy }),
+                    .End => .Some(.CanvasDragEnd { ix: ix, iy: iy }),
+                    .Cancel => .Some(.CanvasDragCancel),
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_modal(mut v: ui.View<Msg>, s: AppState) {
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(c_scrim()),
+        overlay: true,
+        blocks_input: true,
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_bg_surface()),
+        border: .Some(c_border_strong()),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets.all(22.0),
+    })
+    let h_st = v.style(ui.Style { color: .Some(c_text_primary()), font: f_title() })
+    let sec_st = v.style(ui.Style { color: .Some(c_text_secondary()), font: f_small_bold() })
+    let muted_st = v.style(ui.Style { color: .Some(c_text_muted()), font: f_small() })
+
+    v.col("set_scrim", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: scrim_st,
+    }) { mut v =>
+        v.on_click(.ToggleSettings)
+        v.key(.Escape, ui.Mods {}, .ToggleSettings)
+
+        v.col("set_card", ui.Box {
+            w: .Fixed { pt: 520.0 },
+            h: .Hug,
+            gap: 14.0,
+            style: card_st,
+        }) { mut v =>
+            v.row("set_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("st", "Redshot Settings", h_st)
+                let x_st = v.style(ui.Style {
+                    hover_bg: .Some(c_bg_hover()),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(8.0, 4.0),
+                    color: .Some(c_text_secondary()),
+                    font: f_body_bold(),
+                })
+                v.button_styled("sx", "✕", x_st, .ToggleSettings)
+            }
+
+            // Post-Capture Destination Mode
+            v.text("s_pa", "After Capture", sec_st)
+            let cur_pa: redshot_core.PostCaptureAction = redshot_core.parse_post_action(s.config.post_action)
+            let modes: Vec<redshot_core.PostCaptureAction> = [.AskPopup, .OpenEditor, .CopyClipboard, .QuickSave, .CopyAndSave]
+            v.row("pa_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for m in modes {
+                    let on: bool = cur_pa == m
+                    let id_s: str = redshot_core.post_action_id(m)
+                    let lbl: str = match m {
+                        .AskPopup => "Ask Menu",
+                        .OpenEditor => "Editor",
+                        .CopyClipboard => "Clipboard",
+                        .QuickSave => "Save",
+                        .CopyAndSave => "Copy+Save",
+                    }
+                    let b_st = v.style(ui.Style {
+                        bg: .Some(if on { c_accent() } else { c_bg_elevated() }),
+                        hover_bg: .Some(if on { c_accent_hover() } else { c_bg_hover() }),
+                        radius: 6.0,
+                        pad: ui.Insets.xy(9.0, 6.0),
+                        color: .Some(if on { c_text_primary() } else { c_text_secondary() }),
+                        font: f_small_bold(),
+                    })
+                    v.button_styled("pa_${id_s}", lbl, b_st, .SetPostAction { action: m })
+                }
+            }
+
+            // Default File Format
+            v.text("s_fmt", "Default Image Format", sec_st)
+            v.row("fmt_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                let fmts: Vec<str> = ["png", "jpg", "bmp"]
+                for fm in fmts {
+                    let on: bool = s.config.default_format == fm
+                    let b_st = v.style(ui.Style {
+                        bg: .Some(if on { c_accent_soft() } else { c_bg_elevated() }),
+                        hover_bg: .Some(c_bg_hover()),
+                        border: .Some(if on { c_accent() } else { c_border_subtle() }),
+                        border_w: 1.0,
+                        radius: 6.0,
+                        pad: ui.Insets.xy(14.0, 6.0),
+                        color: .Some(if on { c_text_primary() } else { c_text_secondary() }),
+                        font: f_small_bold(),
+                    })
+                    v.button_styled("fmt_${fm}", fm, b_st, .SetFormat { fmt: fm.clone() })
+                }
+            }
+
+            // Toggle rows
+            let tog_row_st = v.style(ui.Style {
+                bg: .Some(c_bg_elevated()),
+                hover_bg: .Some(c_bg_hover()),
+                radius: 7.0,
+                pad: ui.Insets.xy(12.0, 8.0),
+            })
+            let t_lbl = v.style(ui.Style { color: .Some(c_text_primary()), font: f_small() })
+            let on_st = v.style(ui.Style { color: .Some(c_green()), font: f_small_bold() })
+            let off_st = v.style(ui.Style { color: .Some(c_text_muted()), font: f_small_bold() })
+
+            v.row("tg_cur", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: tog_row_st }) { mut v =>
+                v.on_click(.ToggleIncludeCursor)
+                v.text("l", "Include mouse cursor in captures", t_lbl)
+                v.text("v", if s.config.include_cursor { "ON" } else { "OFF" }, if s.config.include_cursor { on_st } else { off_st })
+            }
+            v.row("tg_snd", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: tog_row_st }) { mut v =>
+                v.on_click(.TogglePlaySound)
+                v.text("l", "Play shutter sound on capture", t_lbl)
+                v.text("v", if s.config.play_sound { "ON" } else { "OFF" }, if s.config.play_sound { on_st } else { off_st })
+            }
+            v.row("tg_tray", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: tog_row_st }) { mut v =>
+                v.on_click(.ToggleMinimizeToTray)
+                v.text("l", "Close window to system tray", t_lbl)
+                v.text("v", if s.config.minimize_to_tray { "ON" } else { "OFF" }, if s.config.minimize_to_tray { on_st } else { off_st })
+            }
+            v.row("tg_auto", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center, style: tog_row_st }) { mut v =>
+                v.on_click(.ToggleStartWithWindows)
+                v.text("l", "Start Redshot in tray with Windows", t_lbl)
+                v.text("v", if s.config.start_with_windows { "ON" } else { "OFF" }, if s.config.start_with_windows { on_st } else { off_st })
+            }
+
+            v.text("s_dir", "Quick Save Folder: ${s.config.save_dir}", muted_st)
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { .. } => .Take,
+                .Up { .. } => .Take,
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+priv fn draw_status_bar(mut v: ui.View<Msg>, s: AppState, prtscn_ok: bool) {
+    let sep_st = v.style(ui.Style { bg: .Some(c_border_subtle()) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_bg_surface()),
+        pad: ui.Insets.xy(12.0, 4.0),
+    })
+    let msg_st = v.style(ui.Style { color: .Some(c_text_secondary()), font: f_micro() })
+    let hk_st = v.style(ui.Style {
+        color: .Some(if prtscn_ok { c_green() } else { c_amber() }),
+        font: f_mono(),
+    })
+
+    v.col("status_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.rect("st_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+        v.row("status_bar", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 26.0 },
+            align: .Center,
+            justify: .SpaceBetween,
+            style: bar_st,
+        }) { mut v =>
+            v.text("st_msg", s.status_msg, msg_st)
+            let hk_txt: str = if prtscn_ok {
+                "Hotkeys: PrintScreen · Alt+PrtScn · Ctrl+PrtScn · Shift+PrtScn"
+            } else {
+                "Hotkey: Ctrl+Alt+S (Windows Snipping owns bare PrintScreen)"
+            }
+            v.text("st_hk", hk_txt, hk_st)
+        }
+    }
+}
+
+priv fn register_shortcuts(mut v: ui.View<Msg>, s: AppState) {
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    let none = ui.Mods {}
+
+    v.key(.Char { ch: 99u32 }, cmd, .CopyToClipboard)        // Ctrl+C
+    v.key(.Char { ch: 67u32 }, cmd, .CopyToClipboard)
+    v.key(.Char { ch: 115u32 }, cmd, .QuickSave)             // Ctrl+S
+    v.key(.Char { ch: 83u32 }, cmd, .QuickSave)
+    v.key(.Char { ch: 115u32 }, cmd_shift, .SaveAs)          // Ctrl+Shift+S
+    v.key(.Char { ch: 83u32 }, cmd_shift, .SaveAs)
+    v.key(.Char { ch: 122u32 }, cmd, .Undo)                  // Ctrl+Z
+    v.key(.Char { ch: 90u32 }, cmd, .Undo)
+    v.key(.Char { ch: 121u32 }, cmd, .Redo)                  // Ctrl+Y
+    v.key(.Char { ch: 89u32 }, cmd, .Redo)
+    v.key(.Char { ch: 113u32 }, cmd, .QuitApp)               // Ctrl+Q
+    v.key(.Char { ch: 81u32 }, cmd, .QuitApp)
+
+    if !s.text_focused {
+        v.key(.Char { ch: 97u32 }, none, .SelectTool { tool: .Arrow })       // A
+        v.key(.Char { ch: 114u32 }, none, .SelectTool { tool: .Rectangle })  // R
+        v.key(.Char { ch: 102u32 }, none, .SelectTool { tool: .FilledRect }) // F
+        v.key(.Char { ch: 101u32 }, none, .SelectTool { tool: .Ellipse })    // E
+        v.key(.Char { ch: 108u32 }, none, .SelectTool { tool: .Line })       // L
+        v.key(.Char { ch: 104u32 }, none, .SelectTool { tool: .Highlight })  // H
+        v.key(.Char { ch: 112u32 }, none, .SelectTool { tool: .Freehand })   // P
+        v.key(.Char { ch: 110u32 }, none, .SelectTool { tool: .StepBadge })  // N
+        v.key(.Char { ch: 98u32 }, none, .SelectTool { tool: .Blur })        // B
+        v.key(.Char { ch: 109u32 }, none, .SelectTool { tool: .Pixelate })   // M
+        v.key(.Char { ch: 116u32 }, none, .SelectTool { tool: .Text })       // T
+        v.key(.Char { ch: 107u32 }, none, .SelectTool { tool: .Crop })       // K
+    }
+}
+
+pub fn draw_app(s: AppState, prtscn_ok: bool, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(c_bg_base()) })
+    register_shortcuts(mut v, s)
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_top_bar(mut v, s)
+            draw_props_bar(mut v, s)
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_tool_rail(mut v, s)
+                draw_canvas_stage(mut v, s)
+            }
+            draw_status_bar(mut v, s, prtscn_ok)
+        }
+        if s.show_settings {
+            draw_settings_modal(mut v, s)
+        }
+    }
+}

@@ -1,0 +1,45 @@
+Package {
+    name: "redshot_native"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "redshot_core" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["rs_*"]
+        windows: Link {
+            c_sources: [
+                "c/rs_capture.c",
+                "c/rs_os.c",
+                "c/rs_wic.c"
+            ]
+            include_dirs: ["c"]
+            c_flags: [
+                "-O3",
+                "-DWIN32_LEAN_AND_MEAN",
+                "-DNOMINMAX",
+                "-DUNICODE",
+                "-D_UNICODE",
+                "-DCOBJMACROS",
+                "-D_CRT_SECURE_NO_WARNINGS",
+                "-Wno-unused-parameter",
+                "-Wno-sign-compare",
+                "-Wno-implicit-fallthrough",
+                "-Wno-missing-field-initializers"
+            ]
+            libs: [
+                "user32",
+                "gdi32",
+                "dwmapi",
+                "shell32",
+                "comdlg32",
+                "advapi32",
+                "ole32",
+                "oleaut32",
+                "uuid",
+                "windowscodecs",
+                "winmm",
+                "shlwapi"
+            ]
+        }
+    } }
+}
