@@ -1,295 +1,250 @@
 namespace redshot_app
 
 // ============================================================================
-// Redshot Native Desktop Entry Point — Blood + D3D12 + Win32 Tray & Hotkeys
+// Redshot v0.2.0 Entry Point — Pure-Win32 Lazy Tray Daemon + Vulkan 1.3 Editor
 // ============================================================================
 
-pub const APP_WINDOW_TITLE: str = "Redshot — Screenshot & Editor"
+pub const APP_WINDOW_TITLE: str = "Redshot v0.2.0 — Vulkan Screenshot Editor"
 pub const SINGLE_INSTANCE_MUTEX: str = "Local\\RedshotSingleInstanceMutex"
 
-priv fn poll_os_commands(mut state: AppState) -> bool needs { redshot_native.RedshotSys } {
-    let dirty: bool = false
-    loop {
-        let (cmd, arg): (i32, i32) = redshot_native.poll_command()
-        if cmd == redshot_native.CMD_NONE {
-            break
-        }
-        dirty = true
-        if cmd == redshot_native.CMD_CAPTURE_REGION {
-            state.run_capture(.Region)
-        } else if cmd == redshot_native.CMD_CAPTURE_WINDOW {
-            state.run_capture(.Window)
-        } else if cmd == redshot_native.CMD_CAPTURE_FULLSCREEN {
-            state.run_capture(.FullScreen)
-        } else if cmd == redshot_native.CMD_CAPTURE_LAST_REGION {
-            state.run_capture(.LastRegion)
-        } else if cmd == redshot_native.CMD_OPEN_EDITOR {
-            redshot_native.show_window()
-        } else if cmd == redshot_native.CMD_OPEN_FOLDER {
-            redshot_native.open_folder(state.config.save_dir)
-        } else if cmd == redshot_native.CMD_SET_POST_ACTION {
-            let act: redshot_core.PostCaptureAction = if arg == 1 {
-                .OpenEditor
-            } else if arg == 2 {
-                .CopyClipboard
-            } else if arg == 3 {
-                .QuickSave
-            } else if arg == 4 {
-                .CopyAndSave
-            } else {
-                .AskPopup
-            }
-            state.config.post_action = redshot_core.post_action_id(act)
-            state.config_dirty = true
-            state.status_msg = "After capture: ${redshot_core.post_action_label(act)}"
-        } else if cmd == redshot_native.CMD_QUIT {
-            redshot_native.allow_quit(true)
-            state.quit_requested = true
-            break
-        }
-    }
-    dirty
-}
-
-priv fn run_desktop(start_in_tray: bool, smoke_shot_path: Option<str>) -> u8 needs {
-    ui.WindowHost,
+priv fn handle_tray_cmd(mut s: AppState, cmd: i32, arg: i32) needs {
     redshot_native.RedshotSys,
     std.sys.Fs,
 } {
-    redshot_native.init_dpi()
-    let is_smoke: bool = smoke_shot_path.is_some()
-    let has_mutex: bool = false
-    if !is_smoke {
-        if !redshot_native.single_instance_acquire(SINGLE_INSTANCE_MUTEX, APP_WINDOW_TITLE) {
-            return 0u8
+    if cmd == redshot_native.CMD_CAPTURE_REGION {
+        s.run_capture(.Region, false)
+    } else if cmd == redshot_native.CMD_CAPTURE_OCR {
+        s.run_capture(.Region, true)
+    } else if cmd == redshot_native.CMD_CAPTURE_WINDOW {
+        s.run_capture(.Window, false)
+    } else if cmd == redshot_native.CMD_CAPTURE_FULLSCREEN {
+        s.run_capture(.FullScreen, false)
+    } else if cmd == redshot_native.CMD_CAPTURE_LAST_REGION {
+        s.run_capture(.LastRegion, false)
+    } else if cmd == redshot_native.CMD_OPEN_EDITOR {
+        s.open_editor_window(false)
+    } else if cmd == redshot_native.CMD_OPEN_FOLDER {
+        redshot_native.open_folder(s.config.save_dir)
+    } else if cmd == redshot_native.CMD_SET_POST_ACTION {
+        let act: redshot_core.PostCaptureAction = if arg == 1 {
+            .OpenEditor
+        } else if arg == 2 {
+            .CopyClipboard
+        } else if arg == 3 {
+            .QuickSave
+        } else if arg == 4 {
+            .CopyAndSave
+        } else {
+            .AskPopup
         }
-        has_mutex = true
+        s.config.post_action = redshot_core.post_action_id(act)
+        s.config_dirty = true
+        s.status_msg = "After capture: ${redshot_core.post_action_label(act)}"
+        s.sync_editor(false)
+    } else if cmd == redshot_native.CMD_QUIT {
+        s.quit_requested = true
     }
-    defer {
-        if has_mutex {
-            redshot_native.single_instance_release()
+}
+
+priv fn handle_editor_event(mut s: AppState, ev: i32, a0: i32, a1: i32, a2: i32, a3: i32) needs {
+    redshot_native.RedshotSys,
+    std.sys.Fs,
+} {
+    if ev == redshot_native.EV_CLOSED {
+        s.close_editor_to_tray()
+        return
+    }
+    if ev == redshot_native.EV_QUIT {
+        s.quit_requested = true
+        return
+    }
+    if ev == redshot_native.EV_CAP_REGION {
+        s.run_capture(.Region, false)
+        return
+    }
+    if ev == redshot_native.EV_CAP_WINDOW {
+        s.run_capture(.Window, false)
+        return
+    }
+    if ev == redshot_native.EV_CAP_FULL {
+        s.run_capture(.FullScreen, false)
+        return
+    }
+    if ev == redshot_native.EV_CAP_LAST {
+        s.run_capture(.LastRegion, false)
+        return
+    }
+    if ev == redshot_native.EV_COPY {
+        let _ = s.export_copy_clipboard(false)
+    } else if ev == redshot_native.EV_QUICKSAVE {
+        let _ = s.export_quick_save(false)
+    } else if ev == redshot_native.EV_SAVE_AS {
+        let _ = s.export_save_as()
+    } else if ev == redshot_native.EV_OCR {
+        let _ = s.export_ocr_clipboard(false)
+    } else if ev == redshot_native.EV_PIN {
+        let _ = s.export_pin(false)
+    } else if ev == redshot_native.EV_BEAUTIFY {
+        if s.doc.apply_beautify() {
+            s.recomposite()
+            s.status_msg = "Beautified frame (${s.doc.base_w} x ${s.doc.base_h}) — Ctrl+Z to undo"
         }
-    }
-
-    let cfg: redshot_core.AppConfig = load_config()
-    let state: AppState = AppState.new(cfg)
-
-    // In smoke mode, capture the full screen and stamp a crimson arrow + step badge so we visually verify the editor!
-    if is_smoke {
-        if redshot_native.capture_fullscreen(false) is .Some(cap) {
-            state.load_capture_into_editor(move cap)
-            let cx: i32 = (state.doc.base_w / 3u32).to_i32()
-            let cy: i32 = (state.doc.base_h / 3u32).to_i32()
-            state.doc.add_annotation(redshot_core.Annotation {
-                tool: .Arrow,
-                x0: cx - 120, y0: cy - 80, x1: cx + 80, y1: cy + 40,
-                color: redshot_core.rgb(255u8, 24u8, 64u8),
-                stroke_width: 6u32,
-                points: [],
-                text: "",
-                step_num: 0u32,
-                intensity: 0u32,
-            })
-            state.doc.add_annotation(redshot_core.Annotation {
+    } else if ev == redshot_native.EV_OPEN_FOLDER {
+        redshot_native.open_folder(s.config.save_dir)
+    } else if ev == redshot_native.EV_UNDO {
+        if s.doc.undo() {
+            s.recomposite()
+            s.status_msg = "Undid last edit"
+        }
+    } else if ev == redshot_native.EV_REDO {
+        if s.doc.redo() {
+            s.recomposite()
+            s.status_msg = "Redid edit"
+        }
+    } else if ev == redshot_native.EV_CLEAR {
+        if s.doc.clear_annotations() {
+            s.recomposite()
+            s.status_msg = "Cleared all annotations"
+        }
+    } else if ev == redshot_native.EV_SELECT_TOOL {
+        s.tool_id = a0
+    } else if ev == redshot_native.EV_SELECT_COLOR {
+        s.color = u32_to_rgba(a0.to_u32())
+    } else if ev == redshot_native.EV_SET_STROKE {
+        s.stroke_width = a0.to_u32()
+    } else if ev == redshot_native.EV_SET_STRENGTH {
+        s.censor_strength = a0.to_u32()
+    } else if ev == redshot_native.EV_ZOOM_FIT {
+        s.zoom_fit = true
+        s.zoom_pct = 100
+    } else if ev == redshot_native.EV_ZOOM_100 {
+        s.zoom_fit = false
+        s.zoom_pct = 100
+    } else if ev == redshot_native.EV_ZOOM_IN {
+        s.zoom_fit = false
+        s.zoom_pct = std.num.min<i32>(400, (s.zoom_pct * 5) / 4)
+    } else if ev == redshot_native.EV_ZOOM_OUT {
+        s.zoom_fit = false
+        s.zoom_pct = std.num.max<i32>(25, (s.zoom_pct * 4) / 5)
+    } else if ev == redshot_native.EV_TEXT_CHANGE {
+        s.text_draft = redshot_native.editor_get_text_draft()
+    } else if ev == redshot_native.EV_TOGGLE_CURSOR {
+        s.config.include_cursor = !s.config.include_cursor
+        s.config_dirty = true
+    } else if ev == redshot_native.EV_TOGGLE_SOUND {
+        s.config.play_sound = !s.config.play_sound
+        s.config_dirty = true
+    } else if ev == redshot_native.EV_TOGGLE_AUTOSTART {
+        s.config.start_with_windows = !s.config.start_with_windows
+        redshot_native.set_autostart(s.config.start_with_windows)
+        s.config_dirty = true
+    } else if ev == redshot_native.EV_SET_POST_ACTION {
+        let act: redshot_core.PostCaptureAction = if a0 == 1 {
+            .OpenEditor
+        } else if a0 == 2 {
+            .CopyClipboard
+        } else if a0 == 3 {
+            .QuickSave
+        } else if a0 == 4 {
+            .CopyAndSave
+        } else {
+            .AskPopup
+        }
+        s.config.post_action = redshot_core.post_action_id(act)
+        s.config_dirty = true
+    } else if ev == redshot_native.EV_SET_FORMAT {
+        s.config.default_format = if a0 == 1 { "jpg" } else if a0 == 2 { "bmp" } else { "png" }
+        s.config_dirty = true
+    } else if ev == redshot_native.EV_DRAG_COMMIT {
+        let tool: redshot_core.Tool = tool_from_id(s.tool_id)
+        if tool == .Crop {
+            let r = redshot_core.RectI.from_points(a0, a1, a2, a3)
+            if s.doc.apply_crop(r) {
+                s.recomposite()
+                s.status_msg = "Cropped to ${s.doc.base_w} x ${s.doc.base_h}"
+            }
+        } else if tool == .StepBadge {
+            let n: u32 = s.doc.next_step_num
+            s.doc.add_annotation(redshot_core.Annotation {
                 tool: .StepBadge,
-                x0: cx + 110, y0: cy + 50, x1: cx + 110, y1: cy + 50,
-                color: redshot_core.rgb(255u8, 24u8, 64u8),
-                stroke_width: 6u32,
-                points: [],
-                text: "",
-                step_num: 1u32,
-                intensity: 0u32,
+                x0: a2, y0: a3, x1: a2, y1: a3,
+                color: s.color,
+                stroke_width: s.stroke_width,
+                points: [], text: "", step_num: n, intensity: 0u32,
             })
-            state.recomposite()
-        }
-    }
-
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
-    defer r.close()
-    defer {
-        if !is_smoke && state.os_attached {
-            if redshot_native.get_window_placement() is .Some((x, y, w, h, maxd)) {
-                state.config.window_has_placement = true
-                state.config.window_x = x
-                state.config.window_y = y
-                state.config.window_w = w
-                state.config.window_h = h
-                state.config.window_maximized = maxd
-                state.config_dirty = true
+            s.recomposite()
+            s.status_msg = "Placed step #${n}"
+        } else if tool == .Text {
+            let txt: str = if s.text_draft.is_empty() { "NOTE" } else { s.text_draft.clone() }
+            s.doc.add_annotation(redshot_core.Annotation {
+                tool: .Text,
+                x0: a2, y0: a3, x1: a2, y1: a3,
+                color: s.color,
+                stroke_width: s.stroke_width,
+                points: [], text: move txt, step_num: 0u32, intensity: 0u32,
+            })
+            s.recomposite()
+            s.status_msg = "Stamped text callout"
+        } else {
+            let pts: Vec<redshot_core.Pt> = if tool == .Freehand {
+                redshot_native.editor_get_freehand_pts()
+            } else {
+                []
+            }
+            let dx: i32 = a2 - a0
+            let dy: i32 = a3 - a1
+            if dx * dx + dy * dy >= 9 || pts.len() >= 3u64 {
+                s.doc.add_annotation(redshot_core.Annotation {
+                    tool: tool,
+                    x0: a0, y0: a1, x1: a2, y1: a3,
+                    color: s.color,
+                    stroke_width: s.stroke_width,
+                    points: move pts, text: "", step_num: 0u32, intensity: s.censor_strength,
+                })
+                s.recomposite()
+                s.status_msg = "${s.doc.annotations.len()} annotation(s)"
             }
         }
-        if state.config_dirty {
-            save_config(state.config)
-            state.config_dirty = false
-        }
-        if !is_smoke {
-            redshot_native.os_shutdown()
-        }
     }
+    s.sync_editor(false)
+}
 
-    let opened: bool = false
-    let exit_code: u8 = 0u8
-    let clean: bool = true
-    let smoke_draws: u64 = 0u64
-    defer {
-        if !clean {
-            r.abort_turn()
-        }
+priv fn run_smoke_test(shot_path: str) -> u8 needs { redshot_native.RedshotSys, std.sys.Fs } {
+    let state: AppState = AppState.new(load_config())
+    if redshot_native.capture_fullscreen(false) is .Some(cap) {
+        state.doc = redshot_core.EditorDoc.from_capture(cap.w, cap.h, move cap.rgba, cap.title)
+        let cx: i32 = (state.doc.base_w / 3u32).to_i32()
+        let cy: i32 = (state.doc.base_h / 3u32).to_i32()
+        state.doc.add_annotation(redshot_core.Annotation {
+            tool: .Arrow,
+            x0: cx - 140, y0: cy - 90, x1: cx + 90, y1: cy + 50,
+            color: redshot_core.rgb(255u8, 24u8, 64u8),
+            stroke_width: 6u32,
+            points: [], text: "", step_num: 0u32, intensity: 0u32,
+        })
+        state.doc.add_annotation(redshot_core.Annotation {
+            tool: .StepBadge,
+            x0: cx + 120, y0: cy + 60, x1: cx + 120, y1: cy + 60,
+            color: redshot_core.rgb(255u8, 24u8, 64u8),
+            stroke_width: 6u32,
+            points: [], text: "", step_num: 1u32, intensity: 0u32,
+        })
+        let _ = state.doc.apply_beautify()
+        state.recomposite()
     }
-
-    while !r.should_exit() && !state.quit_requested {
-        clean = false
-
-        let os_dirty: bool = if !is_smoke { poll_os_commands(mut state) } else { false }
-        if state.quit_requested {
-            clean = true
-            break
-        }
-
-        if state.config_dirty {
-            save_config(state.config)
-            state.config_dirty = false
-        }
-
-        r.sh.clear()
-        r.sh.window(ui.app.MAIN, APP_WINDOW_TITLE, 1180.0, 760.0)
-        // Event-driven wake (0% CPU / 0% GPU idle in tray!)
-        r.set_idle_wait_ms(if is_smoke { 50u64 } else { 2000u64 })
-        r.reconcile_windows()
-
-        if !opened {
-            if !r.is_open(ui.app.MAIN) {
-                clean = true
-                exit_code = 2u8
-                break
-            }
-            opened = true
-            if !is_smoke && !state.os_attached {
-                state.os_attached = redshot_native.attach_window(APP_WINDOW_TITLE)
-                redshot_native.set_minimize_to_tray(state.config.minimize_to_tray)
-                if state.os_attached && state.config.window_has_placement {
-                    redshot_native.restore_window_placement(
-                        state.config.window_x,
-                        state.config.window_y,
-                        state.config.window_w,
-                        state.config.window_h,
-                    )
-                    if state.config.window_maximized {
-                        state.window_restore_pending = true
-                    }
-                }
-                if start_in_tray {
-                    redshot_native.hide_window()
-                }
-            }
-        }
-
-        if os_dirty {
-            r.invalidate(ui.app.MAIN)
-        }
-
-        let pump = r.begin_pre_shell()
-        loop {
-            match move pump {
-                .Done => {
-                    if r.is_post_route() {
-                        break
-                    }
-                    if state.quit_requested || r.check_quit_after_step() {
-                        clean = true
-                        state.quit_requested = true
-                        break
-                    }
-                    let qp = r.maybe_queue_quit()
-                    if !(qp is .Done) {
-                        pump = move qp
-                        continue
-                    }
-                    r.reconcile_wakes()
-                    r.begin_post_route()
-                    pump = r.poll_and_begin_route()
-                }
-                .Draw { slot } => {
-                    if state.quit_requested {
-                        r.abort_turn()
-                        clean = true
-                        break
-                    }
-                    let leased = r.take_slot(slot)
-                    if move leased is .Some(lw) {
-                        defer r.restore_slot(slot, move lw)
-                        if state.texture_dirty {
-                            if !state.canvas_img_id.is_none() {
-                                lw.sh.release_image(state.canvas_img_id)
-                                state.canvas_img_id = ui.ImageId.none()
-                            }
-                            if !state.rendered_rgba.is_empty() && state.rendered_w > 0u32 && state.rendered_h > 0u32 {
-                                state.canvas_img_id = lw.sh.upload_image(
-                                    state.rendered_rgba.view_of(),
-                                    state.rendered_w.to_u64(),
-                                    state.rendered_h.to_u64(),
-                                )
-                            }
-                            state.texture_dirty = false
-                        }
-                        state.text_focused = lw.session.scene.eph.focus == text_draft_input_id()
-                        state.viewport_w = lw.session.scene.slab.v.vw
-                        state.viewport_h = lw.session.scene.slab.v.vh
-                        let prt_ok: bool = if is_smoke { true } else { redshot_native.prtscn_registered() }
-                        draw_app(state, prt_ok, mut lw.session.scene.draft)
-                    }
-                    pump = r.after_draw()
-
-                    if state.window_restore_pending && redshot_native.is_window_visible() {
-                        state.window_restore_pending = false
-                        if state.config.window_maximized {
-                            redshot_native.maximize_window()
-                        }
-                        r.invalidate(ui.app.MAIN)
-                    }
-
-                    if smoke_shot_path is .Some(sp) {
-                        smoke_draws += 1u64
-                        if smoke_draws < 2u64 {
-                            r.invalidate(ui.app.MAIN)
-                        } else {
-                            let cap_lease = r.take_slot(slot)
-                            if move cap_lease is .Some(lw) {
-                                defer r.restore_slot(slot, move lw)
-                                let fbytes = lw.session.scene.slab.v.decl.bytes.view_of()
-                                let _ = lw.sh.flush_offscreen(fbytes, ui.engine.FrameKind.Paint, false)
-                                let ok: bool = lw.sh.screenshot(sp)
-                                exit_code = if ok { 0u8 } else { 1u8 }
-                            }
-                            state.quit_requested = true
-                            break
-                        }
-                    }
-                }
-                .On { slot, msg } => {
-                    let sink = r.begin_on_any(slot)
-                    state.handle(move msg)
-                    if state.quit_requested {
-                        let _ = r.end_on_any(slot, move sink)
-                        r.abort_turn()
-                        clean = true
-                        break
-                    }
-                    pump = r.end_on_any(slot, move sink)
-                }
-                .ShellChange { .. } => {
-                    pump = .Done
-                }
-            }
-        }
-        clean = true
-    }
-
-    exit_code
+    state.open_editor_window(true)
+    let gpu: str = redshot_native.editor_gpu_name()
+    state.status_msg = "Smoke verified on ${gpu}"
+    state.sync_editor(true)
+    let ok: bool = redshot_native.editor_save_window_png(shot_path)
+    redshot_native.editor_close()
+    if ok { 0u8 } else { 1u8 }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, redshot_native.RedshotSys } {
+    provide { std.sys.Host, redshot_native.RedshotSys } {
+        redshot_native.init_dpi()
+
         let args: Vec<str> = std.os.args()
         let start_in_tray: bool = false
         let smoke_shot: Option<str> = .None
@@ -303,6 +258,53 @@ pub fn main() -> u8 {
             }
             i += 1u64
         }
-        run_desktop(start_in_tray, smoke_shot)
+
+        if smoke_shot is .Some(sp) {
+            return run_smoke_test(sp)
+        }
+
+        if !redshot_native.single_instance_acquire(SINGLE_INSTANCE_MUTEX, APP_WINDOW_TITLE) {
+            return 0u8
+        }
+        defer redshot_native.single_instance_release()
+
+        let state: AppState = AppState.new(load_config())
+        let _ = redshot_native.tray_start()
+        defer {
+            state.close_editor_to_tray()
+            redshot_native.tray_stop()
+        }
+
+        if !start_in_tray {
+            state.open_editor_window(false)
+        }
+
+        while !state.quit_requested {
+            if state.config_dirty {
+                save_config(state.config)
+                state.config_dirty = false
+            }
+
+            if redshot_native.editor_is_open() {
+                // Drain any pending tray/hotkey commands first
+                let (cmd, arg): (i32, i32) = redshot_native.poll_command()
+                if cmd != redshot_native.CMD_NONE {
+                    handle_tray_cmd(mut state, cmd, arg)
+                    continue
+                }
+                // Block cleanly in Win32 GetMessageW on the Vulkan Editor window (0% CPU idle!)
+                let (ev, a0, a1, a2, a3): (i32, i32, i32, i32, i32) = redshot_native.editor_wait_event()
+                if ev != redshot_native.EV_NONE {
+                    handle_editor_event(mut state, ev, a0, a1, a2, a3)
+                }
+            } else {
+                // PURE LAZY TRAY MODE: ZERO GPU / VULKAN LOADED (~5-8 MB RAM, 2 threads, 0% CPU!)
+                let (cmd, arg): (i32, i32) = redshot_native.wait_command(2000u32)
+                if cmd != redshot_native.CMD_NONE {
+                    handle_tray_cmd(mut state, cmd, arg)
+                }
+            }
+        }
+        0u8
     }
 }

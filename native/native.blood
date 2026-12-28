@@ -1,7 +1,7 @@
 namespace redshot_native
 
 // ============================================================================
-// Safe Blood FFI Wrappers Over Win32 Capture, Tray, Hotkeys, Clipboard & WIC
+// Safe Blood FFI Wrappers Over Win32 Capture, Lazy Tray, OCR, Pin & Vulkan 1.3
 // ============================================================================
 
 pub const CMD_NONE: i32 = 0
@@ -13,6 +13,7 @@ pub const CMD_OPEN_EDITOR: i32 = 5
 pub const CMD_OPEN_FOLDER: i32 = 6
 pub const CMD_QUIT: i32 = 7
 pub const CMD_SET_POST_ACTION: i32 = 8
+pub const CMD_CAPTURE_OCR: i32 = 9
 
 pub const DEST_CANCEL: i32 = 0
 pub const DEST_EDITOR: i32 = 1
@@ -21,10 +22,45 @@ pub const DEST_QUICKSAVE: i32 = 3
 pub const DEST_SAVE_AS: i32 = 4
 pub const DEST_COPY_AND_SAVE: i32 = 5
 pub const DEST_SAVE_OPEN_FOLDER: i32 = 6
+pub const DEST_OCR_CLIPBOARD: i32 = 7
+pub const DEST_PIN_TO_SCREEN: i32 = 8
 
 pub const FMT_PNG: i32 = 0
 pub const FMT_JPG: i32 = 1
 pub const FMT_BMP: i32 = 2
+
+pub const EV_NONE: i32 = 0
+pub const EV_CLOSED: i32 = 1
+pub const EV_QUIT: i32 = 2
+pub const EV_CAP_REGION: i32 = 3
+pub const EV_CAP_WINDOW: i32 = 4
+pub const EV_CAP_FULL: i32 = 5
+pub const EV_CAP_LAST: i32 = 6
+pub const EV_COPY: i32 = 7
+pub const EV_QUICKSAVE: i32 = 8
+pub const EV_SAVE_AS: i32 = 9
+pub const EV_UNDO: i32 = 10
+pub const EV_REDO: i32 = 11
+pub const EV_CLEAR: i32 = 12
+pub const EV_BEAUTIFY: i32 = 13
+pub const EV_OCR: i32 = 14
+pub const EV_PIN: i32 = 15
+pub const EV_OPEN_FOLDER: i32 = 16
+pub const EV_SELECT_TOOL: i32 = 17
+pub const EV_SELECT_COLOR: i32 = 18
+pub const EV_SET_STROKE: i32 = 19
+pub const EV_SET_STRENGTH: i32 = 20
+pub const EV_ZOOM_FIT: i32 = 21
+pub const EV_ZOOM_100: i32 = 22
+pub const EV_ZOOM_IN: i32 = 23
+pub const EV_ZOOM_OUT: i32 = 24
+pub const EV_DRAG_COMMIT: i32 = 25
+pub const EV_TOGGLE_CURSOR: i32 = 26
+pub const EV_TOGGLE_SOUND: i32 = 27
+pub const EV_TOGGLE_AUTOSTART: i32 = 28
+pub const EV_SET_POST_ACTION: i32 = 29
+pub const EV_SET_FORMAT: i32 = 30
+pub const EV_TEXT_CHANGE: i32 = 31
 
 pub shareable extern service RedshotSys {
     fn init_dpi_awareness() = "rs_init_dpi_awareness"
@@ -43,20 +79,16 @@ pub shareable extern service RedshotSys {
     fn clipboard_set_text(utf8: [u8]) -> i32 = "rs_clipboard_set_text"
     fn dialog_save_as(default_dir: [u8], default_name: [u8], mut out_path: [u8]) -> i32 = "rs_dialog_save_as"
 
+    fn ocr_extract_rgba(w: u32, h: u32, rgba: [u8], mut out_utf8: [u8]) -> i32 = "rs_ocr_extract_rgba"
+    fn pin_spawn_rgba(w: u32, h: u32, rgba: [u8]) -> i32 = "rs_pin_spawn_rgba"
+    fn pin_close_all() = "rs_pin_close_all"
+
     fn os_single_instance_acquire(mutex_name: [u8], win_title: [u8]) -> i32 = "rs_os_single_instance_acquire"
     fn os_single_instance_release() = "rs_os_single_instance_release"
-    fn os_attach_window(win_title: [u8]) -> i32 = "rs_os_attach_window"
-    fn os_shutdown() = "rs_os_shutdown"
-    fn os_set_minimize_to_tray(enabled: i32) = "rs_os_set_minimize_to_tray"
-    fn os_allow_quit(allow: i32) = "rs_os_allow_quit"
-    fn os_show_window() = "rs_os_show_window"
-    fn os_hide_window() = "rs_os_hide_window"
-    fn os_is_window_visible() -> i32 = "rs_os_is_window_visible"
-    fn os_get_window_placement(mut out_vals: [i32]) -> i32 = "rs_os_get_window_placement"
-    fn os_restore_window_placement(x: i32, y: i32, w: i32, h: i32) = "rs_os_restore_window_placement"
-    fn os_maximize_window() = "rs_os_maximize_window"
+    fn os_tray_start() -> i32 = "rs_os_tray_start"
+    fn os_tray_stop() = "rs_os_tray_stop"
+    fn os_wait_command(mut out_arg: [i32], timeout_ms: u32) -> i32 = "rs_os_wait_command"
     fn os_poll_command(mut out_arg: [i32]) -> i32 = "rs_os_poll_command"
-    fn os_wake_ui() = "rs_os_wake_ui"
     fn os_tray_notify(title: [u8], body: [u8]) = "rs_os_tray_notify"
     fn os_prtscn_registered() -> i32 = "rs_os_prtscn_registered"
     fn os_local_appdata(mut out_buf: [u8]) -> i32 = "rs_os_local_appdata"
@@ -65,6 +97,24 @@ pub shareable extern service RedshotSys {
     fn os_open_folder(path: [u8]) = "rs_os_open_folder"
     fn os_set_autostart(enabled: i32) = "rs_os_set_autostart"
     fn os_play_shutter() = "rs_os_play_shutter"
+
+    fn editor_open(x: i32, y: i32, w: i32, h: i32, maximized: i32, hidden_smoke: i32) -> i32 = "rs_editor_open"
+    fn editor_close() = "rs_editor_close"
+    fn editor_is_open() -> i32 = "rs_editor_is_open"
+    fn editor_get_placement(mut out_vals: [i32]) -> i32 = "rs_editor_get_placement"
+    fn editor_gpu_name(mut out_buf: [u8]) -> i32 = "rs_editor_gpu_name"
+    fn editor_set_image(w: u32, h: u32, rgba: [u8]) = "rs_editor_set_image"
+    fn editor_sync_ui(
+        tool_id: i32, color_rgba: u32, stroke_w: i32, censor_str: i32,
+        can_undo: i32, can_redo: i32, has_anns: i32,
+        zoom_fit: i32, zoom_pct: i32, post_act: i32, fmt_id: i32,
+        inc_cur: i32, play_snd: i32, autostart: i32, prtscn_ok: i32,
+        status_utf8: [u8], text_draft: [u8],
+    ) = "rs_editor_sync_ui"
+    fn editor_wait_event(mut out_i32: [i32]) -> i32 = "rs_editor_wait_event"
+    fn editor_get_freehand_pts(mut out_xy: [i32]) -> i32 = "rs_editor_get_freehand_pts"
+    fn editor_get_text_draft(mut out_buf: [u8]) -> i32 = "rs_editor_get_text_draft"
+    fn editor_save_window_png(path: [u8]) -> i32 = "rs_editor_save_window_png"
 }
 
 pub struct CaptureResult {
@@ -76,29 +126,21 @@ pub struct CaptureResult {
 }
 
 priv fn decode_utf8_prefix(buf: [u8], n: i32) -> str {
-    if n <= 0 {
-        return ""
-    }
+    if n <= 0 { return "" }
     let len: u64 = n.to_u64()
     let capped: u64 = if len > buf.len() { buf.len() } else { len }
     std.text.from_utf8_lossy(buf[0u64..capped])
 }
 
 priv fn consume_capture(handle: u64, rect: redshot_core.RectI) -> Option<CaptureResult> needs { RedshotSys } {
-    if handle == 0u64 {
-        return .None
-    }
+    if handle == 0u64 { return .None }
     defer RedshotSys.cap_free(handle)
 
     let wh: Vec<u32> = Vec.filled(2u64, 0u32)
-    if RedshotSys.cap_get_dims(handle, mut wh.items.slice_mut(0u64, 2u64)) == 0 {
-        return .None
-    }
+    if RedshotSys.cap_get_dims(handle, mut wh.items.slice_mut(0u64, 2u64)) == 0 { return .None }
     let w: u32 = wh[0u64]
     let h: u32 = wh[1u64]
-    if w == 0u32 || h == 0u32 {
-        return .None
-    }
+    if w == 0u32 || h == 0u32 { return .None }
 
     let tbuf: Vec<u8> = Vec.filled(256u64, 0u8)
     let tn: i32 = RedshotSys.cap_get_title(handle, mut tbuf.items.slice_mut(0u64, 256u64))
@@ -107,22 +149,12 @@ priv fn consume_capture(handle: u64, rect: redshot_core.RectI) -> Option<Capture
     let total: u64 = w.to_u64() * h.to_u64() * 4u64
     let rgba: Vec<u8> = Vec.filled(total, 0u8)
     let copied: u64 = RedshotSys.cap_copy_rgba(handle, mut rgba.items.slice_mut(0u64, total))
-    if copied != total {
-        return .None
-    }
+    if copied != total { return .None }
 
-    .Some(CaptureResult {
-        w: w,
-        h: h,
-        rgba: move rgba,
-        rect: rect,
-        title: title,
-    })
+    .Some(CaptureResult { w: w, h: h, rgba: move rgba, rect: rect, title: title })
 }
 
-pub fn init_dpi() needs { RedshotSys } {
-    RedshotSys.init_dpi_awareness()
-}
+pub fn init_dpi() needs { RedshotSys } { RedshotSys.init_dpi_awareness() }
 
 pub fn capture_region(include_cursor: bool) -> Option<CaptureResult> needs { RedshotSys } {
     let r: Vec<i32> = Vec.filled(4u64, 0i32)
@@ -160,14 +192,27 @@ pub fn copy_image_to_clipboard(w: u32, h: u32, rgba: [u8]) -> bool needs { Redsh
     RedshotSys.clipboard_set_rgba(w, h, rgba) != 0
 }
 
+pub fn copy_text_to_clipboard(text: str) -> bool needs { RedshotSys } {
+    let tb: Vec<u8> = std.bytes.of_str(text)
+    RedshotSys.clipboard_set_text(tb.view_of()) != 0
+}
+
+pub fn ocr_extract_text(w: u32, h: u32, rgba: [u8]) -> str needs { RedshotSys } {
+    let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let n: i32 = RedshotSys.ocr_extract_rgba(w, h, rgba, mut buf.items.slice_mut(0u64, 65536u64))
+    decode_utf8_prefix(buf.view_of(), n)
+}
+
+pub fn pin_to_screen(w: u32, h: u32, rgba: [u8]) -> bool needs { RedshotSys } {
+    RedshotSys.pin_spawn_rgba(w, h, rgba) != 0
+}
+
 pub fn save_as_dialog(default_dir: str, default_name: str) -> Option<str> needs { RedshotSys } {
     let db: Vec<u8> = std.bytes.of_str(default_dir)
     let nb: Vec<u8> = std.bytes.of_str(default_name)
     let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
     let n: i32 = RedshotSys.dialog_save_as(db.view_of(), nb.view_of(), mut buf.items.slice_mut(0u64, 1024u64))
-    if n <= 0 {
-        return .None
-    }
+    if n <= 0 { return .None }
     let s: str = decode_utf8_prefix(buf.view_of(), n)
     if s.is_empty() { .None } else { .Some(s) }
 }
@@ -184,82 +229,30 @@ pub fn pictures_dir() -> str needs { RedshotSys } {
     decode_utf8_prefix(buf.view_of(), n)
 }
 
-pub fn local_unix_secs() -> u64 needs { RedshotSys } {
-    RedshotSys.os_local_unix_secs()
-}
-
-pub fn open_folder(path: str) needs { RedshotSys } {
-    let pb: Vec<u8> = std.bytes.of_str(path)
-    RedshotSys.os_open_folder(pb.view_of())
-}
-
-pub fn set_autostart(enabled: bool) needs { RedshotSys } {
-    RedshotSys.os_set_autostart(if enabled { 1 } else { 0 })
-}
-
-pub fn play_shutter() needs { RedshotSys } {
-    RedshotSys.os_play_shutter()
-}
-
+pub fn local_unix_secs() -> u64 needs { RedshotSys } { RedshotSys.os_local_unix_secs() }
+pub fn open_folder(path: str) needs { RedshotSys } { let pb = std.bytes.of_str(path); RedshotSys.os_open_folder(pb.view_of()) }
+pub fn set_autostart(enabled: bool) needs { RedshotSys } { RedshotSys.os_set_autostart(if enabled { 1 } else { 0 }) }
+pub fn play_shutter() needs { RedshotSys } { RedshotSys.os_play_shutter() }
 pub fn tray_notify(title: str, body: str) needs { RedshotSys } {
-    let tb: Vec<u8> = std.bytes.of_str(title)
-    let bb: Vec<u8> = std.bytes.of_str(body)
+    let tb = std.bytes.of_str(title)
+    let bb = std.bytes.of_str(body)
     RedshotSys.os_tray_notify(tb.view_of(), bb.view_of())
 }
 
 pub fn single_instance_acquire(mutex_name: str, win_title: str) -> bool needs { RedshotSys } {
-    let mb: Vec<u8> = std.bytes.of_str(mutex_name)
-    let wb: Vec<u8> = std.bytes.of_str(win_title)
+    let mb = std.bytes.of_str(mutex_name)
+    let wb = std.bytes.of_str(win_title)
     RedshotSys.os_single_instance_acquire(mb.view_of(), wb.view_of()) != 0
 }
+pub fn single_instance_release() needs { RedshotSys } { RedshotSys.os_single_instance_release() }
+pub fn tray_start() -> bool needs { RedshotSys } { RedshotSys.os_tray_start() != 0 }
+pub fn tray_stop() needs { RedshotSys } { RedshotSys.os_tray_stop() }
+pub fn prtscn_registered() -> bool needs { RedshotSys } { RedshotSys.os_prtscn_registered() != 0 }
 
-pub fn single_instance_release() needs { RedshotSys } {
-    RedshotSys.os_single_instance_release()
-}
-
-pub fn attach_window(win_title: str) -> bool needs { RedshotSys } {
-    let wb: Vec<u8> = std.bytes.of_str(win_title)
-    RedshotSys.os_attach_window(wb.view_of()) != 0
-}
-
-pub fn os_shutdown() needs { RedshotSys } {
-    RedshotSys.os_shutdown()
-}
-
-pub fn set_minimize_to_tray(enabled: bool) needs { RedshotSys } {
-    RedshotSys.os_set_minimize_to_tray(if enabled { 1 } else { 0 })
-}
-
-pub fn allow_quit(allow: bool) needs { RedshotSys } {
-    RedshotSys.os_allow_quit(if allow { 1 } else { 0 })
-}
-
-pub fn show_window() needs { RedshotSys } {
-    RedshotSys.os_show_window()
-}
-
-pub fn hide_window() needs { RedshotSys } {
-    RedshotSys.os_hide_window()
-}
-
-pub fn is_window_visible() -> bool needs { RedshotSys } {
-    RedshotSys.os_is_window_visible() != 0
-}
-
-pub fn get_window_placement() -> Option<(i32, i32, i32, i32, bool)> needs { RedshotSys } {
-    let v: Vec<i32> = Vec.filled(5u64, 0i32)
-    if RedshotSys.os_get_window_placement(mut v.items.slice_mut(0u64, 5u64)) == 0 {
-        return .None
-    }
-    .Some((v[0u64], v[1u64], v[2u64], v[3u64], v[4u64] != 0))
-}
-
-pub fn restore_window_placement(x: i32, y: i32, w: i32, h: i32) needs { RedshotSys } {
-    RedshotSys.os_restore_window_placement(x, y, w, h)
-}
-
-pub fn maximize_window() needs { RedshotSys } {
-    RedshotSys.os_maximize_window()
+pub fn wait_command(timeout_ms: u32) -> (i32, i32) needs { RedshotSys } {
+    let arg: Vec<i32> = Vec.filled(1u64, 0i32)
+    let cmd: i32 = RedshotSys.os_wait_command(mut arg.items.slice_mut(0u64, 1u64), timeout_ms)
+    (cmd, arg[0u64])
 }
 
 pub fn poll_command() -> (i32, i32) needs { RedshotSys } {
@@ -268,6 +261,78 @@ pub fn poll_command() -> (i32, i32) needs { RedshotSys } {
     (cmd, arg[0u64])
 }
 
-pub fn prtscn_registered() -> bool needs { RedshotSys } {
-    RedshotSys.os_prtscn_registered() != 0
+pub fn editor_open(x: i32, y: i32, w: i32, h: i32, maximized: bool, hidden_smoke: bool) -> bool needs { RedshotSys } {
+    RedshotSys.editor_open(x, y, w, h, if maximized { 1 } else { 0 }, if hidden_smoke { 1 } else { 0 }) != 0
+}
+pub fn editor_close() needs { RedshotSys } { RedshotSys.editor_close() }
+pub fn editor_is_open() -> bool needs { RedshotSys } { RedshotSys.editor_is_open() != 0 }
+
+pub fn editor_get_placement() -> Option<(i32, i32, i32, i32, bool)> needs { RedshotSys } {
+    let v: Vec<i32> = Vec.filled(5u64, 0i32)
+    if RedshotSys.editor_get_placement(mut v.items.slice_mut(0u64, 5u64)) == 0 { return .None }
+    .Some((v[0u64], v[1u64], v[2u64], v[3u64], v[4u64] != 0))
+}
+
+pub fn editor_gpu_name() -> str needs { RedshotSys } {
+    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let n: i32 = RedshotSys.editor_gpu_name(mut buf.items.slice_mut(0u64, 256u64))
+    decode_utf8_prefix(buf.view_of(), n)
+}
+
+pub fn editor_set_image(w: u32, h: u32, rgba: [u8]) needs { RedshotSys } {
+    RedshotSys.editor_set_image(w, h, rgba)
+}
+
+pub fn editor_sync_ui(
+    tool_id: i32, color_rgba: u32, stroke_w: i32, censor_str: i32,
+    can_undo: bool, can_redo: bool, has_anns: bool,
+    zoom_fit: bool, zoom_pct: i32, post_act: i32, fmt_id: i32,
+    inc_cur: bool, play_snd: bool, autostart: bool, prtscn_ok: bool,
+    status_txt: str, text_draft: str,
+) needs { RedshotSys } {
+    let sb = std.bytes.of_str(status_txt)
+    let tb = std.bytes.of_str(text_draft)
+    RedshotSys.editor_sync_ui(
+        tool_id, color_rgba, stroke_w, censor_str,
+        if can_undo { 1 } else { 0 },
+        if can_redo { 1 } else { 0 },
+        if has_anns { 1 } else { 0 },
+        if zoom_fit { 1 } else { 0 },
+        zoom_pct, post_act, fmt_id,
+        if inc_cur { 1 } else { 0 },
+        if play_snd { 1 } else { 0 },
+        if autostart { 1 } else { 0 },
+        if prtscn_ok { 1 } else { 0 },
+        sb.view_of(), tb.view_of(),
+    )
+}
+
+pub fn editor_wait_event() -> (i32, i32, i32, i32, i32) needs { RedshotSys } {
+    let a: Vec<i32> = Vec.filled(6u64, 0i32)
+    let ev: i32 = RedshotSys.editor_wait_event(mut a.items.slice_mut(0u64, 6u64))
+    (ev, a[0u64], a[1u64], a[2u64], a[3u64])
+}
+
+pub fn editor_get_freehand_pts() -> Vec<redshot_core.Pt> needs { RedshotSys } {
+    let raw: Vec<i32> = Vec.filled(2048u64, 0i32)
+    let n: i32 = RedshotSys.editor_get_freehand_pts(mut raw.items.slice_mut(0u64, 2048u64))
+    let out: Vec<redshot_core.Pt> = []
+    let i: i32 = 0
+    while i < n {
+        let idx: u64 = (i * 2).to_u64()
+        out.push(redshot_core.Pt { x: raw[idx], y: raw[idx + 1u64] })
+        i += 1
+    }
+    out
+}
+
+pub fn editor_get_text_draft() -> str needs { RedshotSys } {
+    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+    let n: i32 = RedshotSys.editor_get_text_draft(mut buf.items.slice_mut(0u64, 256u64))
+    decode_utf8_prefix(buf.view_of(), n)
+}
+
+pub fn editor_save_window_png(path: str) -> bool needs { RedshotSys } {
+    let pb = std.bytes.of_str(path)
+    RedshotSys.editor_save_window_png(pb.view_of()) != 0
 }

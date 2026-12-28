@@ -703,3 +703,106 @@ pub fn composite_document(doc: EditorDoc) -> Vec<u8> {
     }
     out
 }
+
+/// Wraps an RGBA8 image in a sleek obsidian-to-crimson gradient backdrop with
+/// anti-aliased rounded corners and a soft drop shadow (for Twitter / docs / PRs).
+pub fn render_beautify_frame(w: u32, h: u32, rgba: [u8], pad: u32, radius: u32) -> (u32, u32, Vec<u8>) {
+    let p: i32 = std.num.clamp<i32>(pad.to_i32(), 16, 96)
+    let r: f32 = std.num.clamp<f32>(radius.to_f32(), 4.0f32, 32.0f32)
+    let ow: u32 = w + (p * 2).to_u32()
+    let oh: u32 = h + (p * 2).to_u32()
+    let out: Vec<u8> = Vec.with_capacity(ow.to_u64() * oh.to_u64() * 4u64)
+
+    let fw: f32 = ow.to_f32()
+    let fh: f32 = oh.to_f32()
+    let iw: f32 = w.to_f32()
+    let ih: f32 = h.to_f32()
+    let pf: f32 = p.to_f32()
+
+    let y: i32 = 0
+    while y < oh.to_i32() {
+        let ny: f32 = y.to_f32() / std.num.max<f32>(1.0f32, fh - 1.0f32)
+        let x: i32 = 0
+        while x < ow.to_i32() {
+            let nx: f32 = x.to_f32() / std.num.max<f32>(1.0f32, fw - 1.0f32)
+
+            // Fast interior path: strictly inside the rounded box (no sqrt needed!)
+            let in_x: i32 = x - p
+            let in_y: i32 = y - p
+            let ri: i32 = radius.to_i32()
+            if in_x >= ri && in_x < w.to_i32() - ri && in_y >= 2 && in_y < h.to_i32() - 2 {
+                let sidx: u64 = (in_y.to_u64() * w.to_u64() + in_x.to_u64()) * 4u64
+                out.push(rgba[sidx])
+                out.push(rgba[sidx + 1u64])
+                out.push(rgba[sidx + 2u64])
+                out.push(255u8)
+                x += 1
+                continue
+            }
+
+            // Sleek diagonal obsidian -> deep crimson -> slate gradient backdrop
+            let diag: f32 = nx * 0.65f32 + ny * 0.35f32
+            let glow_dx: f32 = nx - 0.25f32
+            let glow_dy: f32 = ny - 0.22f32
+            let glow: f32 = std.num.max<f32>(0.0f32, 1.0f32 - std.f32.sqrt(glow_dx * glow_dx + glow_dy * glow_dy) * 1.45f32)
+            let br: f32 = 16.0f32 + diag * 32.0f32 + glow * 92.0f32
+            let bg: f32 = 14.0f32 + diag * 10.0f32 + glow * 10.0f32
+            let bb: f32 = 24.0f32 + (1.0f32 - diag) * 28.0f32 + glow * 28.0f32
+
+            // Signed distance to rounded image box (centered at [pf..pf+iw, pf..pf+ih])
+            let lx: f32 = x.to_f32() + 0.5f32 - pf
+            let ly: f32 = y.to_f32() + 0.5f32 - pf
+            let qx: f32 = std.f32.abs(lx - iw * 0.5f32) - (iw * 0.5f32 - r)
+            let qy: f32 = std.f32.abs(ly - ih * 0.5f32) - (ih * 0.5f32 - r)
+            let out_d: f32 = std.f32.sqrt(std.num.max<f32>(qx, 0.0f32) * std.num.max<f32>(qx, 0.0f32) + std.num.max<f32>(qy, 0.0f32) * std.num.max<f32>(qy, 0.0f32))
+            let in_d: f32 = std.num.min<f32>(std.num.max<f32>(qx, qy), 0.0f32)
+            let sdf: f32 = out_d + in_d - r
+
+            // Drop shadow offset downward by 10px
+            let sy: f32 = ly - 10.0f32
+            let sqx: f32 = std.f32.abs(lx - iw * 0.5f32) - (iw * 0.5f32 - r)
+            let sqy: f32 = std.f32.abs(sy - ih * 0.5f32) - (ih * 0.5f32 - r)
+            let sd_out: f32 = std.f32.sqrt(std.num.max<f32>(sqx, 0.0f32) * std.num.max<f32>(sqx, 0.0f32) + std.num.max<f32>(sqy, 0.0f32) * std.num.max<f32>(sqy, 0.0f32))
+            let sd_in: f32 = std.num.min<f32>(std.num.max<f32>(sqx, sqy), 0.0f32)
+            let shadow_d: f32 = sd_out + sd_in - r
+
+            let sh_alpha: f32 = if shadow_d < 28.0f32 {
+                let u: f32 = std.num.clamp<f32>(1.0f32 - std.num.max<f32>(0.0f32, shadow_d) / 28.0f32, 0.0f32, 1.0f32)
+                u * u * 0.62f32
+            } else {
+                0.0f32
+            }
+
+            let fr: f32 = br * (1.0f32 - sh_alpha)
+            let fg: f32 = bg * (1.0f32 - sh_alpha)
+            let fb: f32 = bb * (1.0f32 - sh_alpha)
+
+            let cov: f32 = std.num.clamp<f32>(0.5f32 - sdf, 0.0f32, 1.0f32)
+            if cov > 0.001f32 {
+                let sx_i: i32 = std.num.clamp<i32>(x - p, 0, w.to_i32() - 1)
+                let sy_i: i32 = std.num.clamp<i32>(y - p, 0, h.to_i32() - 1)
+                let sidx: u64 = (sy_i.to_u64() * w.to_u64() + sx_i.to_u64()) * 4u64
+                let sr: f32 = rgba[sidx].to_f32()
+                let sg: f32 = rgba[sidx + 1u64].to_f32()
+                let sb: f32 = rgba[sidx + 2u64].to_f32()
+                // Crisp subtle 1px luminous border right at the rounded edge
+                let rim: f32 = if sdf > -1.3f32 && sdf < 0.4f32 { 0.22f32 } else { 0.0f32 }
+                let ir: f32 = sr * (1.0f32 - rim) + 255.0f32 * rim
+                let ig: f32 = sg * (1.0f32 - rim) + 220.0f32 * rim
+                let ib: f32 = sb * (1.0f32 - rim) + 230.0f32 * rim
+                out.push(clamp_u8(std.f32.round(ir * cov + fr * (1.0f32 - cov)).to_i32()))
+                out.push(clamp_u8(std.f32.round(ig * cov + fg * (1.0f32 - cov)).to_i32()))
+                out.push(clamp_u8(std.f32.round(ib * cov + fb * (1.0f32 - cov)).to_i32()))
+                out.push(255u8)
+            } else {
+                out.push(clamp_u8(std.f32.round(fr).to_i32()))
+                out.push(clamp_u8(std.f32.round(fg).to_i32()))
+                out.push(clamp_u8(std.f32.round(fb).to_i32()))
+                out.push(255u8)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    (ow, oh, move out)
+}

@@ -785,10 +785,12 @@ int32_t rs_show_post_capture_menu(int32_t width, int32_t height) {
     AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, hdr);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, RS_DEST_CLIPBOARD,        L"&Copy to Clipboard");
-    AppendMenuW(menu, MF_STRING, RS_DEST_EDITOR,           L"Open in Image &Editor");
+    AppendMenuW(menu, MF_STRING, RS_DEST_EDITOR,           L"Open in &Vulkan Editor");
+    AppendMenuW(menu, MF_STRING, RS_DEST_OCR_CLIPBOARD,    L"Copy &Text (Local OCR)");
+    AppendMenuW(menu, MF_STRING, RS_DEST_PIN_TO_SCREEN,    L"&Pin to Screen (Float)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, RS_DEST_QUICKSAVE,        L"&Quick Save (Pictures\\Redshot)");
     AppendMenuW(menu, MF_STRING, RS_DEST_COPY_AND_SAVE,    L"Copy + Quick Save (&B)");
-    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, RS_DEST_SAVE_AS,          L"&Save As...");
     AppendMenuW(menu, MF_STRING, RS_DEST_SAVE_OPEN_FOLDER, L"Save && Open &Folder");
 

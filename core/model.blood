@@ -4,7 +4,7 @@ namespace redshot_core
 // Redshot Core Domain Model, Editor Document, Undo/Redo & Config
 // ============================================================================
 
-pub const APP_VERSION: str = "0.1.0"
+pub const APP_VERSION: str = "0.2.0"
 pub const APP_NAME: str = "Redshot"
 
 @derive(Copy, Eq, std.Json)
@@ -332,6 +332,23 @@ pub fn EditorDoc.apply_crop(mut doc: EditorDoc, raw_rect: RectI) -> bool {
     doc.base_h = nh
     doc.base_rgba = move new_rgba
     doc.annotations = move shifted
+    doc.dirty = true
+    true
+}
+
+/// Wraps the current composited image in a sleek obsidian-crimson rounded frame with drop shadow.
+pub fn EditorDoc.apply_beautify(mut doc: EditorDoc) -> bool {
+    if !doc.has_image() {
+        return false
+    }
+    doc.push_undo()
+    let flattened: Vec<u8> = composite_document(doc)
+    let pad: u32 = 48u32
+    let (bw, bh, framed): (u32, u32, Vec<u8>) = render_beautify_frame(doc.base_w, doc.base_h, flattened.view_of(), pad, 14u32)
+    doc.base_w = bw
+    doc.base_h = bh
+    doc.base_rgba = move framed
+    doc.annotations.clear()
     doc.dirty = true
     true
 }

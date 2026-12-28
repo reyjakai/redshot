@@ -167,3 +167,11 @@ test "filename formatting and config json roundtrip" {
     }
     assert(parsed is .Some(_))
 }
+
+test "beautify adds gradient rounded frame and supports undo" {
+    let doc = EditorDoc.from_capture(64u32, 48u32, make_checker_rgba(64u32, 48u32), "Pretty")
+    assert(doc.apply_beautify())
+    assert(doc.base_w == 160u32 && doc.base_h == 144u32)
+    assert(doc.undo())
+    assert(doc.base_w == 64u32 && doc.base_h == 48u32)
+}

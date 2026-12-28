@@ -1,119 +1,45 @@
 namespace redshot_app
 
 // ============================================================================
-// Redshot Editor State, Config Persistence & Capture Workflow
+// Redshot v0.2.0 State, Config, Capture Dispatch, Local OCR, Pin & Beautify
 // ============================================================================
-
-pub enum Msg {
-    // Captures
-    CaptureRegion
-    CaptureWindow
-    CaptureFullScreen
-    CaptureLastRegion
-
-    // Export / File
-    CopyToClipboard
-    QuickSave
-    SaveAs
-    OpenSaveFolder
-
-    // Editing
-    SelectTool { tool: redshot_core.Tool }
-    SelectColor { color: redshot_core.Rgba }
-    SetStrokeWidth { width: u32 }
-    SetCensorStrength { strength: u32 }
-    SetTextDraft { text: str }
-    Undo
-    Redo
-    ClearAnnotations
-
-    // Canvas Drag (pixel coordinates in screenshot space)
-    CanvasDragStart { ix: i32, iy: i32 }
-    CanvasDragMove { ix: i32, iy: i32 }
-    CanvasDragEnd { ix: i32, iy: i32 }
-    CanvasDragCancel
-
-    // Zoom
-    ZoomFit
-    Zoom100
-    ZoomIn
-    ZoomOut
-
-    // Settings & Window
-    ToggleSettings
-    SetPostAction { action: redshot_core.PostCaptureAction }
-    SetFormat { fmt: str }
-    ToggleIncludeCursor
-    TogglePlaySound
-    ToggleMinimizeToTray
-    ToggleStartWithWindows
-    HideToTray
-    QuitApp
-    Noop
-}
 
 pub struct AppState {
     pub config: redshot_core.AppConfig
     pub config_dirty: bool
     pub doc: redshot_core.EditorDoc
 
-    // Active tool settings
-    pub tool: redshot_core.Tool
+    pub tool_id: i32
     pub color: redshot_core.Rgba
     pub stroke_width: u32
     pub censor_strength: u32
     pub text_draft: str
-    pub text_focused: bool
 
-    // Live drag preview state (pixel coords)
-    pub dragging: bool
-    pub drag_x0: i32
-    pub drag_y0: i32
-    pub drag_x1: i32
-    pub drag_y1: i32
-    pub drag_points: Vec<redshot_core.Pt>
-
-    // Composited preview texture
     pub rendered_rgba: Vec<u8>
     pub rendered_w: u32
     pub rendered_h: u32
-    pub texture_dirty: bool
-    pub canvas_img_id: ui.ImageId
 
-    // View state
     pub zoom_fit: bool
-    pub zoom_scale: f32
-    pub viewport_w: f32
-    pub viewport_h: f32
-    pub show_settings: bool
+    pub zoom_pct: i32
     pub status_msg: str
-    pub os_attached: bool
-    pub window_restore_pending: bool
     pub quit_requested: bool
 }
 
 priv fn config_path() -> str needs { redshot_native.RedshotSys } {
     let base: str = redshot_native.local_appdata()
-    if base.is_empty() {
-        "redshot-config.json"
-    } else {
-        "${base}\\Redshot\\config.json"
-    }
+    if base.is_empty() { "redshot-config.json" } else { "${base}\\Redshot\\config.json" }
 }
 
 pub fn load_config() -> redshot_core.AppConfig needs { redshot_native.RedshotSys, std.sys.Fs } {
     let pics: str = redshot_native.pictures_dir()
     let def: redshot_core.AppConfig = redshot_core.AppConfig.default_for(pics)
-    let path: str = config_path()
     let raw_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(path)?)
+        .Some(std.sys.Fs.read_text(config_path())?)
     } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
     }
-    let .Some(raw) = raw_opt else {
-        return def
-    }
+    let .Some(raw) = raw_opt else { return def }
     try {
         std.json.decode<redshot_core.AppConfig>(raw)?
     } catch {
@@ -146,72 +72,46 @@ pub fn save_config(cfg: redshot_core.AppConfig) needs { redshot_native.RedshotSy
     }
 }
 
-pub fn AppState.new(cfg: redshot_core.AppConfig) -> AppState {
-    AppState {
-        config: cfg.duplicate(),
-        config_dirty: false,
-        doc: redshot_core.EditorDoc.empty(),
-        tool: .Arrow,
-        color: redshot_core.rgb(255u8, 24u8, 64u8),
-        stroke_width: 4u32,
-        censor_strength: 12u32,
-        text_draft: "NOTE",
-        text_focused: false,
-        dragging: false,
-        drag_x0: 0,
-        drag_y0: 0,
-        drag_x1: 0,
-        drag_y1: 0,
-        drag_points: [],
-        rendered_rgba: [],
-        rendered_w: 0u32,
-        rendered_h: 0u32,
-        texture_dirty: false,
-        canvas_img_id: ui.ImageId.none(),
-        zoom_fit: true,
-        zoom_scale: 1.0f32,
-        viewport_w: 1180.0f32,
-        viewport_h: 760.0f32,
-        show_settings: false,
-        status_msg: "Ready — Press PrintScreen (or Ctrl+Alt+S) to capture",
-        os_attached: false,
-        window_restore_pending: false,
-        quit_requested: false,
-    }
+pub fn tool_from_id(id: i32) -> redshot_core.Tool {
+    if id == 1 { .Rectangle }
+    else if id == 2 { .FilledRect }
+    else if id == 3 { .Ellipse }
+    else if id == 4 { .Line }
+    else if id == 5 { .Highlight }
+    else if id == 6 { .Freehand }
+    else if id == 7 { .StepBadge }
+    else if id == 8 { .Blur }
+    else if id == 9 { .Pixelate }
+    else if id == 10 { .Text }
+    else if id == 11 { .Crop }
+    else { .Arrow }
 }
 
-pub fn AppState.recomposite(mut s: AppState) {
-    if !s.doc.has_image() {
-        s.rendered_rgba = []
-        s.rendered_w = 0u32
-        s.rendered_h = 0u32
-        s.texture_dirty = true
-        return
-    }
-    s.rendered_rgba = redshot_core.composite_document(s.doc)
-    s.rendered_w = s.doc.base_w
-    s.rendered_h = s.doc.base_h
-    s.texture_dirty = true
+pub fn rgba_to_u32(c: redshot_core.Rgba) -> u32 {
+    (c.r.to_u32() << 24u32) | (c.g.to_u32() << 16u32) | (c.b.to_u32() << 8u32) | c.a.to_u32()
 }
 
-pub fn AppState.load_capture_into_editor(mut s: AppState, move cap: redshot_native.CaptureResult) {
-    s.doc = redshot_core.EditorDoc.from_capture(cap.w, cap.h, move cap.rgba, cap.title)
-    s.dragging = false
-    s.drag_points.clear()
-    s.zoom_fit = true
-    s.zoom_scale = 1.0f32
-    s.recomposite()
-    s.status_msg = "Captured ${s.doc.base_w} x ${s.doc.base_h} — Annotate, Ctrl+C copy, or Ctrl+S save"
+pub fn u32_to_rgba(v: u32) -> redshot_core.Rgba {
+    redshot_core.rgba(
+        ((v >> 24u32) & 255u32).to_u8(),
+        ((v >> 16u32) & 255u32).to_u8(),
+        ((v >> 8u32) & 255u32).to_u8(),
+        (v & 255u32).to_u8(),
+    )
 }
 
-priv fn fmt_id_from_str(ext: str) -> i32 {
-    if ext == "jpg" || ext == "jpeg" {
-        redshot_native.FMT_JPG
-    } else if ext == "bmp" {
-        redshot_native.FMT_BMP
-    } else {
-        redshot_native.FMT_PNG
-    }
+pub fn post_action_to_i32(s: str) -> i32 {
+    if s == "editor" { 1 }
+    else if s == "clipboard" { 2 }
+    else if s == "save" { 3 }
+    else if s == "copy_save" { 4 }
+    else { 0 }
+}
+
+pub fn fmt_id_from_str(ext: str) -> i32 {
+    if ext == "jpg" || ext == "jpeg" { redshot_native.FMT_JPG }
+    else if ext == "bmp" { redshot_native.FMT_BMP }
+    else { redshot_native.FMT_PNG }
 }
 
 priv fn fmt_id_from_path(path: str) -> i32 {
@@ -224,18 +124,144 @@ priv fn fmt_id_from_path(path: str) -> i32 {
     }
 }
 
+pub fn AppState.new(cfg: redshot_core.AppConfig) -> AppState {
+    AppState {
+        config: cfg.duplicate(),
+        config_dirty: false,
+        doc: redshot_core.EditorDoc.empty(),
+        tool_id: 0,
+        color: redshot_core.rgb(255u8, 24u8, 64u8),
+        stroke_width: 4u32,
+        censor_strength: 12u32,
+        text_draft: "NOTE",
+        rendered_rgba: [],
+        rendered_w: 0u32,
+        rendered_h: 0u32,
+        zoom_fit: true,
+        zoom_pct: 100,
+        status_msg: "Ready — PrintScreen (Region) · Ctrl+Shift+O (Local OCR)",
+        quit_requested: false,
+    }
+}
+
+pub fn AppState.recomposite(mut s: AppState) needs { redshot_native.RedshotSys } {
+    if !s.doc.has_image() {
+        s.rendered_rgba = []
+        s.rendered_w = 0u32
+        s.rendered_h = 0u32
+    } else {
+        s.rendered_rgba = redshot_core.composite_document(s.doc)
+        s.rendered_w = s.doc.base_w
+        s.rendered_h = s.doc.base_h
+    }
+    if redshot_native.editor_is_open() {
+        redshot_native.editor_set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
+    }
+}
+
+pub fn AppState.sync_editor(s: AppState, is_smoke: bool) needs { redshot_native.RedshotSys } {
+    if !redshot_native.editor_is_open() {
+        return
+    }
+    redshot_native.editor_sync_ui(
+        s.tool_id,
+        rgba_to_u32(s.color),
+        s.stroke_width.to_i32(),
+        s.censor_strength.to_i32(),
+        s.doc.can_undo(),
+        s.doc.can_redo(),
+        !s.doc.annotations.is_empty(),
+        s.zoom_fit,
+        s.zoom_pct,
+        post_action_to_i32(s.config.post_action),
+        fmt_id_from_str(s.config.default_format),
+        s.config.include_cursor,
+        s.config.play_sound,
+        s.config.start_with_windows,
+        if is_smoke { true } else { redshot_native.prtscn_registered() },
+        s.status_msg,
+        s.text_draft,
+    )
+}
+
+pub fn AppState.open_editor_window(mut s: AppState, hidden_smoke: bool) needs { redshot_native.RedshotSys } {
+    let x: i32 = if s.config.window_has_placement { s.config.window_x } else { 0 }
+    let y: i32 = if s.config.window_has_placement { s.config.window_y } else { 0 }
+    let w: i32 = if s.config.window_has_placement { s.config.window_w } else { 1220 }
+    let h: i32 = if s.config.window_has_placement { s.config.window_h } else { 780 }
+    let _ = redshot_native.editor_open(x, y, w, h, s.config.window_maximized, hidden_smoke)
+    if s.rendered_w > 0u32 && s.rendered_h > 0u32 && !s.rendered_rgba.is_empty() {
+        redshot_native.editor_set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
+    }
+    s.sync_editor(hidden_smoke)
+}
+
+pub fn AppState.close_editor_to_tray(mut s: AppState) needs { redshot_native.RedshotSys, std.sys.Fs } {
+    if redshot_native.editor_is_open() {
+        if redshot_native.editor_get_placement() is .Some((x, y, w, h, maxd)) {
+            s.config.window_has_placement = true
+            s.config.window_x = x
+            s.config.window_y = y
+            s.config.window_w = w
+            s.config.window_h = h
+            s.config.window_maximized = maxd
+            s.config_dirty = true
+        }
+        redshot_native.editor_close()
+    }
+    if s.config_dirty {
+        save_config(s.config)
+        s.config_dirty = false
+    }
+}
+
 pub fn AppState.export_copy_clipboard(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys } {
     if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
         return false
     }
     let ok: bool = redshot_native.copy_image_to_clipboard(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     if ok {
-        s.status_msg = "Copied ${s.rendered_w} x ${s.rendered_h} to clipboard"
+        s.status_msg = "Copied ${s.rendered_w} x ${s.rendered_h} to clipboard (CF_DIB + PNG)"
         if notify {
             redshot_native.tray_notify("Redshot", "Copied ${s.rendered_w} x ${s.rendered_h} to clipboard")
         }
     } else {
         s.status_msg = "Failed to copy image to clipboard"
+    }
+    ok
+}
+
+pub fn AppState.export_ocr_clipboard(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys } {
+    if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
+        return false
+    }
+    let txt: str = redshot_native.ocr_extract_text(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
+    if txt.is_empty() {
+        s.status_msg = "OCR: no text detected in capture"
+        if notify {
+            redshot_native.tray_notify("Redshot OCR", "No text detected in selected region")
+        }
+        return false
+    }
+    let _ = redshot_native.copy_text_to_clipboard(txt)
+    let n: u64 = std.bytes.of_str(txt).len()
+    s.status_msg = "OCR copied ${n} bytes of text to clipboard"
+    if notify {
+        redshot_native.tray_notify("Redshot OCR Copied", txt)
+    }
+    true
+}
+
+pub fn AppState.export_pin(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys } {
+    if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
+        return false
+    }
+    let ok: bool = redshot_native.pin_to_screen(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
+    if ok {
+        s.status_msg = "Pinned ${s.rendered_w} x ${s.rendered_h} (drag to move, wheel=opacity, right-click=close)"
+        if notify {
+            redshot_native.tray_notify("Redshot Pin", "Pinned to screen (scroll=opacity, right-click=close)")
+        }
     }
     ok
 }
@@ -269,9 +295,7 @@ pub fn AppState.export_save_as(mut s: AppState) -> bool needs { redshot_native.R
     }
     let now: u64 = redshot_native.local_unix_secs()
     let fname: str = redshot_core.format_capture_filename(now, s.doc.source_title, s.config.default_format)
-    let .Some(chosen) = redshot_native.save_as_dialog(s.config.save_dir, fname) else {
-        return false
-    }
+    let .Some(chosen) = redshot_native.save_as_dialog(s.config.save_dir, fname) else { return false }
     let fmt: i32 = fmt_id_from_path(chosen)
     let ok: bool = redshot_native.save_image(chosen, fmt, s.config.jpeg_quality, s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     if ok {
@@ -283,12 +307,13 @@ pub fn AppState.export_save_as(mut s: AppState) -> bool needs { redshot_native.R
     ok
 }
 
-/// Runs a capture mode, saves last region, and dispatches via configured PostCaptureAction
-/// (Ask Popup, Open Editor, Copy Clipboard, Quick Save, or Copy + Save).
-pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode) needs { redshot_native.RedshotSys } {
-    let was_visible: bool = redshot_native.is_window_visible()
-    if was_visible {
-        redshot_native.hide_window()
+pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode, force_ocr: bool) needs {
+    redshot_native.RedshotSys,
+    std.sys.Fs,
+} {
+    let was_open: bool = redshot_native.editor_is_open()
+    if was_open {
+        s.close_editor_to_tray()
     }
 
     let cap_opt: Option<redshot_native.CaptureResult> = match mode {
@@ -313,9 +338,7 @@ pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode) nee
     }
 
     let .Some(cap) = move cap_opt else {
-        if was_visible {
-            redshot_native.show_window()
-        }
+        if was_open { s.open_editor_window(false) }
         return
     }
 
@@ -323,7 +346,6 @@ pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode) nee
         redshot_native.play_shutter()
     }
 
-    // Remember region for Shift+PrintScreen (Capture Last Region)
     if cap.rect.w >= 4 && cap.rect.h >= 4 {
         s.config.last_region_valid = true
         s.config.last_rx = cap.rect.x
@@ -333,13 +355,23 @@ pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode) nee
         s.config_dirty = true
     }
 
-    let cap_w: u32 = cap.w
-    let cap_h: u32 = cap.h
-    s.load_capture_into_editor(move cap)
+    let cw: u32 = cap.w
+    let ch: u32 = cap.h
+    s.doc = redshot_core.EditorDoc.from_capture(cw, ch, move cap.rgba, cap.title)
+    s.zoom_fit = true
+    s.zoom_pct = 100
+    s.recomposite()
+    s.status_msg = "Captured ${cw} x ${ch} — Annotate, G=Beautify, O=OCR, Ctrl+P=Pin, Ctrl+C=Copy"
+
+    if force_ocr {
+        let _ = s.export_ocr_clipboard(true)
+        if was_open { s.open_editor_window(false) }
+        return
+    }
 
     let action: redshot_core.PostCaptureAction = redshot_core.parse_post_action(s.config.post_action)
     let dest: i32 = match action {
-        .AskPopup => redshot_native.show_post_capture_menu(cap_w, cap_h),
+        .AskPopup => redshot_native.show_post_capture_menu(cw, ch),
         .OpenEditor => redshot_native.DEST_EDITOR,
         .CopyClipboard => redshot_native.DEST_CLIPBOARD,
         .QuickSave => redshot_native.DEST_QUICKSAVE,
@@ -347,271 +379,31 @@ pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode) nee
     }
 
     if dest == redshot_native.DEST_EDITOR {
-        redshot_native.show_window()
+        s.open_editor_window(false)
     } else if dest == redshot_native.DEST_CLIPBOARD {
         let _ = s.export_copy_clipboard(true)
-        if was_visible {
-            redshot_native.show_window()
-        }
+        if was_open { s.open_editor_window(false) }
+    } else if dest == redshot_native.DEST_OCR_CLIPBOARD {
+        let _ = s.export_ocr_clipboard(true)
+        if was_open { s.open_editor_window(false) }
+    } else if dest == redshot_native.DEST_PIN_TO_SCREEN {
+        let _ = s.export_pin(true)
+        if was_open { s.open_editor_window(false) }
     } else if dest == redshot_native.DEST_QUICKSAVE {
         let _ = s.export_quick_save(true)
-        if was_visible {
-            redshot_native.show_window()
-        }
+        if was_open { s.open_editor_window(false) }
     } else if dest == redshot_native.DEST_COPY_AND_SAVE {
         let _ = s.export_copy_clipboard(false)
         let _ = s.export_quick_save(false)
-        redshot_native.tray_notify("Redshot", "Copied & saved ${cap_w} x ${cap_h}")
-        if was_visible {
-            redshot_native.show_window()
-        }
+        redshot_native.tray_notify("Redshot", "Copied & saved ${cw} x ${ch}")
+        if was_open { s.open_editor_window(false) }
     } else if dest == redshot_native.DEST_SAVE_AS {
         let _ = s.export_save_as()
-        if was_visible {
-            redshot_native.show_window()
-        }
+        if was_open { s.open_editor_window(false) }
     } else if dest == redshot_native.DEST_SAVE_OPEN_FOLDER {
         let _ = s.export_quick_save(false)
         redshot_native.open_folder(s.config.save_dir)
     } else {
-        // Cancelled popup
-        if was_visible {
-            redshot_native.show_window()
-        }
-    }
-}
-
-pub fn AppState.handle(mut s: AppState, move msg: Msg) needs { redshot_native.RedshotSys } {
-    match move msg {
-        .CaptureRegion => s.run_capture(.Region),
-        .CaptureWindow => s.run_capture(.Window),
-        .CaptureFullScreen => s.run_capture(.FullScreen),
-        .CaptureLastRegion => s.run_capture(.LastRegion),
-
-        .CopyToClipboard => {
-            let _ = s.export_copy_clipboard(false)
-        },
-        .QuickSave => {
-            let _ = s.export_quick_save(false)
-        },
-        .SaveAs => {
-            let _ = s.export_save_as()
-        },
-        .OpenSaveFolder => {
-            redshot_native.open_folder(s.config.save_dir)
-        },
-
-        .SelectTool { tool } => {
-            s.tool = tool
-            s.dragging = false
-            s.drag_points.clear()
-        },
-        .SelectColor { color } => {
-            s.color = color
-        },
-        .SetStrokeWidth { width } => {
-            s.stroke_width = width
-        },
-        .SetCensorStrength { strength } => {
-            s.censor_strength = strength
-        },
-        .SetTextDraft { text } => {
-            s.text_draft = move text
-        },
-
-        .Undo => {
-            if s.doc.undo() {
-                s.recomposite()
-                s.status_msg = "Undid last edit"
-            }
-        },
-        .Redo => {
-            if s.doc.redo() {
-                s.recomposite()
-                s.status_msg = "Redid edit"
-            }
-        },
-        .ClearAnnotations => {
-            if s.doc.clear_annotations() {
-                s.recomposite()
-                s.status_msg = "Cleared all annotations"
-            }
-        },
-
-        .CanvasDragStart { ix, iy } => {
-            if !s.doc.has_image() {
-                return
-            }
-            s.dragging = true
-            s.drag_x0 = ix
-            s.drag_y0 = iy
-            s.drag_x1 = ix
-            s.drag_y1 = iy
-            s.drag_points.clear()
-            s.drag_points.push(redshot_core.Pt { x: ix, y: iy })
-        },
-        .CanvasDragMove { ix, iy } => {
-            if !s.dragging {
-                return
-            }
-            s.drag_x1 = ix
-            s.drag_y1 = iy
-            if s.tool == .Freehand {
-                if s.drag_points.is_empty() {
-                    s.drag_points.push(redshot_core.Pt { x: ix, y: iy })
-                } else {
-                    let last: redshot_core.Pt = s.drag_points[s.drag_points.len() - 1u64]
-                    let dx: i32 = ix - last.x
-                    let dy: i32 = iy - last.y
-                    if dx * dx + dy * dy >= 4 {
-                        s.drag_points.push(redshot_core.Pt { x: ix, y: iy })
-                    }
-                }
-            }
-        },
-        .CanvasDragEnd { ix, iy } => {
-            if !s.dragging {
-                return
-            }
-            s.dragging = false
-            s.drag_x1 = ix
-            s.drag_y1 = iy
-
-            if s.tool == .Crop {
-                let r = redshot_core.RectI.from_points(s.drag_x0, s.drag_y0, ix, iy)
-                if s.doc.apply_crop(r) {
-                    s.recomposite()
-                    s.status_msg = "Cropped to ${s.doc.base_w} x ${s.doc.base_h}"
-                }
-                s.drag_points.clear()
-                return
-            }
-
-            if s.tool == .StepBadge {
-                let n: u32 = s.doc.next_step_num
-                s.doc.add_annotation(redshot_core.Annotation {
-                    tool: .StepBadge,
-                    x0: ix,
-                    y0: iy,
-                    x1: ix,
-                    y1: iy,
-                    color: s.color,
-                    stroke_width: s.stroke_width,
-                    points: [],
-                    text: "",
-                    step_num: n,
-                    intensity: 0u32,
-                })
-                s.recomposite()
-                s.status_msg = "Placed step #${n}"
-                s.drag_points.clear()
-                return
-            }
-
-            if s.tool == .Text {
-                let txt: str = if s.text_draft.is_empty() { "NOTE" } else { s.text_draft.clone() }
-                s.doc.add_annotation(redshot_core.Annotation {
-                    tool: .Text,
-                    x0: ix,
-                    y0: iy,
-                    x1: ix,
-                    y1: iy,
-                    color: s.color,
-                    stroke_width: s.stroke_width,
-                    points: [],
-                    text: move txt,
-                    step_num: 0u32,
-                    intensity: 0u32,
-                })
-                s.recomposite()
-                s.status_msg = "Stamped text callout"
-                s.drag_points.clear()
-                return
-            }
-
-            let dx: i32 = ix - s.drag_x0
-            let dy: i32 = iy - s.drag_y0
-            if dx * dx + dy * dy < 9 && s.drag_points.len() < 3u64 {
-                s.drag_points.clear()
-                return
-            }
-
-            let pts: Vec<redshot_core.Pt> = std.mem.replace<Vec<redshot_core.Pt>>(mut s.drag_points, [])
-            s.doc.add_annotation(redshot_core.Annotation {
-                tool: s.tool,
-                x0: s.drag_x0,
-                y0: s.drag_y0,
-                x1: ix,
-                y1: iy,
-                color: s.color,
-                stroke_width: s.stroke_width,
-                points: move pts,
-                text: "",
-                step_num: 0u32,
-                intensity: s.censor_strength,
-            })
-            s.recomposite()
-            s.status_msg = "${s.doc.annotations.len()} annotation(s)"
-        },
-        .CanvasDragCancel => {
-            s.dragging = false
-            s.drag_points.clear()
-        },
-
-        .ZoomFit => {
-            s.zoom_fit = true
-            s.zoom_scale = 1.0f32
-        },
-        .Zoom100 => {
-            s.zoom_fit = false
-            s.zoom_scale = 1.0f32
-        },
-        .ZoomIn => {
-            s.zoom_fit = false
-            s.zoom_scale = std.num.min<f32>(s.zoom_scale * 1.25f32, 4.0f32)
-        },
-        .ZoomOut => {
-            s.zoom_fit = false
-            s.zoom_scale = std.num.max<f32>(s.zoom_scale * 0.8f32, 0.25f32)
-        },
-
-        .ToggleSettings => {
-            s.show_settings = !s.show_settings
-        },
-        .SetPostAction { action } => {
-            s.config.post_action = redshot_core.post_action_id(action)
-            s.config_dirty = true
-            s.status_msg = "After capture: ${redshot_core.post_action_label(action)}"
-        },
-        .SetFormat { fmt } => {
-            s.config.default_format = move fmt
-            s.config_dirty = true
-        },
-        .ToggleIncludeCursor => {
-            s.config.include_cursor = !s.config.include_cursor
-            s.config_dirty = true
-        },
-        .TogglePlaySound => {
-            s.config.play_sound = !s.config.play_sound
-            s.config_dirty = true
-        },
-        .ToggleMinimizeToTray => {
-            s.config.minimize_to_tray = !s.config.minimize_to_tray
-            redshot_native.set_minimize_to_tray(s.config.minimize_to_tray)
-            s.config_dirty = true
-        },
-        .ToggleStartWithWindows => {
-            s.config.start_with_windows = !s.config.start_with_windows
-            redshot_native.set_autostart(s.config.start_with_windows)
-            s.config_dirty = true
-        },
-        .HideToTray => {
-            redshot_native.hide_window()
-        },
-        .QuitApp => {
-            redshot_native.allow_quit(true)
-            s.quit_requested = true
-        },
-        .Noop => {},
+        if was_open { s.open_editor_window(false) }
     }
 }

@@ -1,6 +1,6 @@
 Package {
     name: "redshot_native"
-    version: "0.1.0"
+    version: "0.2.0"
     deps: [
         Dep { name: "redshot_core" }
     ]
@@ -10,7 +10,11 @@ Package {
             c_sources: [
                 "c/rs_capture.c",
                 "c/rs_os.c",
-                "c/rs_wic.c"
+                "c/rs_wic.c",
+                "c/rs_ocr.c",
+                "c/rs_pin.c",
+                "c/rs_vulkan.c",
+                "c/rs_editor.c"
             ]
             include_dirs: ["c"]
             c_flags: [
@@ -20,6 +24,8 @@ Package {
                 "-DUNICODE",
                 "-D_UNICODE",
                 "-DCOBJMACROS",
+                "-DVK_USE_PLATFORM_WIN32_KHR",
+                "-DVK_NO_PROTOTYPES",
                 "-D_CRT_SECURE_NO_WARNINGS",
                 "-Wno-unused-parameter",
                 "-Wno-sign-compare",
@@ -36,6 +42,7 @@ Package {
                 "ole32",
                 "oleaut32",
                 "uuid",
+                "runtimeobject",
                 "windowscodecs",
                 "winmm",
                 "shlwapi"

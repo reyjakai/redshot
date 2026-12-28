@@ -1,32 +1,25 @@
 # Redshot
 
-Native Windows screenshot capture & GPU-accelerated annotation editor written in **Blood** — a tiny, fast, zero-Electron, zero-.NET replacement for Greenshot.
+Native Windows screenshot capture & **Vulkan 1.3** GPU annotation editor written in **Blood (`v0.0.26`)** — a tiny, ultra-low-RAM, zero-Electron, zero-.NET replacement for Greenshot.
 
-## Features
+## Why It's Better Than Greenshot
+- **Pure-Win32 Lazy Tray Daemon (~6 MB Idle RAM, 2–3 Threads):** Zero GPU/Vulkan device loaded while sitting in the system tray! Spins up **Vulkan 1.3** (`VK_KHR_win32_surface` + `VK_KHR_swapchain`) lazily only when you open the Image Editor, and tears it down completely when closed back to tray.
+- **Offline Local OCR (`Ctrl+Shift+O` / Popup Menu / `O` in Editor):** Built-in Windows 11 `Windows.Media.Ocr` neural text extraction — drag any region and copy text straight to clipboard with zero cloud calls and zero external DLLs.
+- **Pin Screenshot to Screen (`Ctrl+P` / Popup Menu):** Float any capture as a borderless always-on-top reference window — drag anywhere, scroll mouse wheel to adjust opacity (`25%–100%`), `Ctrl+C` to copy, right-click or `Esc` to close.
+- **One-Click Beautify (`G` in Editor):** Wraps any screenshot in a sleek obsidian-crimson gradient backdrop with anti-aliased rounded corners and soft drop shadow (undoable with `Ctrl+Z`).
 - **Instant Multi-Monitor Region Capture (`PrintScreen` / `Ctrl+Alt+S`):**
   - Freezes all monitors immediately with PerMonitorV2 DPI awareness
-  - Crimson crosshair guides + live dimension badge + **8× pixel magnifier loupe** with `#RRGGBB` readout (`C` copies hex color directly to clipboard!)
-  - Smart **hover window snap** (single-click or press `Space` to capture any window under your cursor cleanly with DWM borderless bounds)
-  - 1px arrow-key cursor nudge (`Shift+Arrow` for 10px)
-- **Global Hotkeys:**
-  - `PrintScreen` (or `Ctrl+Alt+S`) — Capture Region
-  - `Alt+PrintScreen` — Capture Active Window (zero invisible Windows 11 border)
-  - `Ctrl+PrintScreen` — Capture Full Screen (all monitors)
-  - `Shift+PrintScreen` — Capture Last Region
-- **Classic Greenshot Post-Capture Workflow:**
-  - Choose **Ask (Popup Menu)**, **Open in Editor**, **Copy to Clipboard**, **Quick Save**, or **Copy + Quick Save**
-  - Multi-format clipboard export (`CF_DIB` + `PNG`) so pasting works crisply in Discord, Chrome, Slack, T3 Code, Paint, and Office
-- **Native D3D12 + DirectWrite Annotation Editor:**
-  - 12 tools: **Arrow** (`A`), **Rectangle** (`R`), **Filled Box** (`F`), **Ellipse** (`E`), **Line** (`L`), **Highlighter** (`H`), **Freehand** (`P`), **Numbered Step Counter** (`N`), **Irreversible Gaussian Blur Censor** (`B`), **Irreversible Pixelate Censor** (`M`), **Text Callout** (`T`), and **Crop** (`K`)
-  - Unlimited Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), including undoable Crop
-  - Native Windows WIC export (`PNG`, `JPG`, `BMP`) with zero external DLLs
-  - System tray integration (`0%` CPU / `0%` GPU idle), multi-monitor window placement memory, and optional Windows autostart
+  - Crimson crosshair guides + live dimension badge + **8× pixel magnifier loupe** with `#RRGGBB` hex copy (`C`)
+  - Smart **hover window snap** (single-click or `Space` snaps cleanly to any window with DWM borderless bounds) + 1px arrow-key nudge
+- **12-Tool Vulkan Annotation Editor:**
+  - Arrow (`A`), Rect (`R`), Filled Box (`F`), Oval (`E`), Line (`L`), Multiply Highlighter (`H`), Freehand (`P`), Auto-Numbered Step Counter (`N`), **Irreversible Gaussian Blur (`B`)**, **Irreversible Pixelate Censor (`M`)**, Text Callout (`T`), Undoable Crop (`K`), plus Undo/Redo (`Ctrl+Z`/`Ctrl+Y`).
+- **Multi-Format Export:** Universal `CF_DIB + PNG` clipboard (`Ctrl+C`) + native Windows WIC `PNG`/`JPG`/`BMP` (`Ctrl+S` / `Ctrl+Shift+S`).
 
 ## Build & Test
 
 ```powershell
 blood check
 blood test
-blood lint
+blood lint core native app
 .\scripts\build-release.ps1
 ```
