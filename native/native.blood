@@ -73,6 +73,7 @@ pub shareable extern service RedshotSys {
     fn cap_copy_rgba(handle: u64, mut out_buf: [u8]) -> u64 = "rs_cap_copy_rgba"
     fn cap_free(handle: u64) = "rs_cap_free"
     fn show_post_capture_menu(width: i32, height: i32) -> i32 = "rs_show_post_capture_menu"
+    fn bench_region_overlay(mut out_ms: [f64]) -> i32 = "rs_bench_region_overlay"
 
     fn wic_save_rgba(path: [u8], fmt: i32, jpeg_quality: u32, w: u32, h: u32, rgba: [u8]) -> i32 = "rs_wic_save_rgba"
     fn clipboard_set_rgba(w: u32, h: u32, rgba: [u8]) -> i32 = "rs_clipboard_set_rgba"
@@ -181,6 +182,12 @@ pub fn capture_rect(rect: redshot_core.RectI, include_cursor: bool) -> Option<Ca
 
 pub fn show_post_capture_menu(w: u32, h: u32) -> i32 needs { RedshotSys } {
     RedshotSys.show_post_capture_menu(w.to_i32(), h.to_i32())
+}
+
+pub fn bench_region_overlay() -> (f64, f64, f64) needs { RedshotSys } {
+    let out: Vec<f64> = Vec.filled(3u64, 0.0f64)
+    let _ = RedshotSys.bench_region_overlay(mut out.items.slice_mut(0u64, 3u64))
+    (out[0u64], out[1u64], out[2u64])
 }
 
 pub fn save_image(path: str, fmt: i32, jpeg_quality: u32, w: u32, h: u32, rgba: [u8]) -> bool needs { RedshotSys } {

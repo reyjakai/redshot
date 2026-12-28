@@ -80,6 +80,7 @@ int32_t  rs_cap_get_title(uint64_t handle, uint8_t *out_buf, size_t out_len);
 uint64_t rs_cap_copy_rgba(uint64_t handle, uint8_t *out_buf, size_t out_len);
 void     rs_cap_free(uint64_t handle);
 int32_t  rs_show_post_capture_menu(int32_t width, int32_t height);
+int32_t  rs_bench_region_overlay(double *out_ms, size_t out_len);
 
 // WIC save, clipboard, and file dialog API (rs_wic.c)
 int32_t  rs_wic_save_rgba(const uint8_t *path, size_t path_len, int32_t fmt, uint32_t jpeg_quality,

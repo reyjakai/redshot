@@ -4,7 +4,7 @@ namespace redshot_app
 // Redshot v0.2.0 Entry Point — Pure-Win32 Lazy Tray Daemon + Vulkan 1.3 Editor
 // ============================================================================
 
-pub const APP_WINDOW_TITLE: str = "Redshot v0.2.0 — Vulkan Screenshot Editor"
+pub const APP_WINDOW_TITLE: str = "Redshot v0.3.0 — Vulkan Screenshot Editor"
 pub const SINGLE_INSTANCE_MUTEX: str = "Local\\RedshotSingleInstanceMutex"
 
 priv fn handle_tray_cmd(mut s: AppState, cmd: i32, arg: i32) needs {
@@ -247,16 +247,25 @@ pub fn main() -> u8 {
 
         let args: Vec<str> = std.os.args()
         let start_in_tray: bool = false
+        let bench_overlay: bool = false
         let smoke_shot: Option<str> = .None
         let i: u64 = 0u64
         while i < args.len() {
             if args[i] == "--tray" {
                 start_in_tray = true
+            } else if args[i] == "--bench-prtscn" {
+                bench_overlay = true
             } else if args[i] == "--smoke-screenshot" && i + 1u64 < args.len() {
                 smoke_shot = .Some(args[i + 1u64].clone())
                 i += 1u64
             }
             i += 1u64
+        }
+
+        if bench_overlay {
+            let (t_show, t_s1, t_full): (f64, f64, f64) = redshot_native.bench_region_overlay()
+            std.sys.Stdio.eprintln("PRTSCN_FIRST_PAINT_MS=${t_show} STAGE1_ACTIVE_MON_MS=${t_s1} FULL_DUAL_FROZEN_MS=${t_full}")
+            return 0u8
         }
 
         if smoke_shot is .Some(sp) {

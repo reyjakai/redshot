@@ -468,7 +468,7 @@ static void paint_and_present(void) {
         int cx = st_x + st_w / 2;
         int cy = st_y + st_h / 2 - 40;
         RECT t1 = { cx - 320, cy - 46, cx + 320, cy - 8 };
-        draw_text_utf8(dc, g_ed.f_title, "Redshot v0.2.0 — Vulkan Editor", &t1, RGB(248, 248, 252), DT_CENTER | DT_VCENTER);
+        draw_text_utf8(dc, g_ed.f_title, "Redshot v0.3.0 — Vulkan Editor", &t1, RGB(248, 248, 252), DT_CENTER | DT_VCENTER);
         RECT t2 = { cx - 360, cy, cx + 360, cy + 28 };
         draw_text_utf8(dc, g_ed.f_ui, "Capture Region (PrintScreen)  ·  Local OCR (Ctrl+Shift+O)  ·  Pin  ·  Beautify",
                        &t2, RGB(158, 158, 176), DT_CENTER | DT_VCENTER);
@@ -772,7 +772,7 @@ int32_t rs_editor_open(int32_t x, int32_t y, int32_t w, int32_t h, int32_t maxim
     }
 
     g_ed.hwnd = CreateWindowExW(
-        0, kEdCls, L"Redshot v0.2.0 — Vulkan Screenshot Editor",
+        0, kEdCls, L"Redshot v0.3.0 — Vulkan Screenshot Editor",
         WS_OVERLAPPEDWINDOW,
         wx, wy, ww, wh,
         NULL, NULL, GetModuleHandleW(NULL), NULL

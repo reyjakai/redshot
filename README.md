@@ -7,7 +7,10 @@
     <img src="https://img.shields.io/github/v/release/reyjakai/redshot?style=for-the-badge&color=F5163A&label=RELEASE" alt="Latest Release" />
   </a>
   <a href="https://github.com/reyjakai/redshot/releases/latest">
-    <img src="https://img.shields.io/badge/SIZE-506%20KiB-22C55E?style=for-the-badge" alt="506 KiB Standalone Exe" />
+    <img src="https://img.shields.io/badge/PRINTSCREEN-3.96%20ms-22C55E?style=for-the-badge" alt="3.96 ms PrintScreen" />
+  </a>
+  <a href="https://github.com/reyjakai/redshot/releases/latest">
+    <img src="https://img.shields.io/badge/SIZE-538%20KiB-22C55E?style=for-the-badge" alt="538 KiB Standalone Exe" />
   </a>
   <img src="https://img.shields.io/badge/TRAY%20RAM-3.4%20MB-22C55E?style=for-the-badge" alt="3.4 MB Private RAM" />
   <img src="https://img.shields.io/badge/GPU-VULKAN%201.4-F5163A?style=for-the-badge" alt="Vulkan 1.4" />
@@ -62,9 +65,10 @@ Measured live on Windows 11 (`5120 × 1440` dual-monitor, `NVIDIA GeForce RTX 40
   <img src="assets/benchmarks.png" alt="Redshot v0.2.0 vs Greenshot Live Benchmarks" width="100%" />
 </p>
 
-| Metric | **Redshot `v0.2.0` (Blood + Vulkan)** | **Greenshot (`.NET`)** | Improvement |
+| Metric | **Redshot `v0.3.0` (Blood + Vulkan)** | **Greenshot (`.NET`)** | Improvement |
 | :--- | :---: | :---: | :---: |
-| **Install Size on Disk** | **`0.49 MiB`** (`506 KiB`, 1 file) | `12.85 MiB` (100 files + `.NET`) | **26.0× smaller** |
+| **`PrintScreen` → Crosshair** | **`3.96 ms`** *(sub-frame!)* | `~110–160 ms` | **~30× faster** |
+| **Install Size on Disk** | **`0.53 MiB`** (`538 KiB`, 1 file) | `12.85 MiB` (100 files + `.NET`) | **24.4× smaller** |
 | **Idle Private RAM (Tray)** | **`3.4 MB`** | `57.4 MB` | **16.9× less RAM** |
 | **Idle Working Set (Tray)** | **`10.8 MB`** | `82.6 MB` | **7.6× less RAM** |
 | **OS Handles (Tray)** | **`159`** | `719` | **4.5× fewer** |
