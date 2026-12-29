@@ -61,6 +61,7 @@ pub const EV_TOGGLE_AUTOSTART: i32 = 28
 pub const EV_SET_POST_ACTION: i32 = 29
 pub const EV_SET_FORMAT: i32 = 30
 pub const EV_TEXT_CHANGE: i32 = 31
+pub const EV_CLAIM_PRTSCN: i32 = 32
 
 pub shareable extern service RedshotSys {
     fn init_dpi_awareness() = "rs_init_dpi_awareness"
@@ -92,6 +93,7 @@ pub shareable extern service RedshotSys {
     fn os_poll_command(mut out_arg: [i32]) -> i32 = "rs_os_poll_command"
     fn os_tray_notify(title: [u8], body: [u8]) = "rs_os_tray_notify"
     fn os_prtscn_registered() -> i32 = "rs_os_prtscn_registered"
+    fn os_claim_prtscn() -> i32 = "rs_os_claim_prtscn"
     fn os_local_appdata(mut out_buf: [u8]) -> i32 = "rs_os_local_appdata"
     fn os_pictures_dir(mut out_buf: [u8]) -> i32 = "rs_os_pictures_dir"
     fn os_local_unix_secs() -> u64 = "rs_os_local_unix_secs"
@@ -255,6 +257,7 @@ pub fn single_instance_release() needs { RedshotSys } { RedshotSys.os_single_ins
 pub fn tray_start() -> bool needs { RedshotSys } { RedshotSys.os_tray_start() != 0 }
 pub fn tray_stop() needs { RedshotSys } { RedshotSys.os_tray_stop() }
 pub fn prtscn_registered() -> bool needs { RedshotSys } { RedshotSys.os_prtscn_registered() != 0 }
+pub fn claim_prtscn() -> bool needs { RedshotSys } { RedshotSys.os_claim_prtscn() != 0 }
 
 pub fn wait_command(timeout_ms: u32) -> (i32, i32) needs { RedshotSys } {
     let arg: Vec<i32> = Vec.filled(1u64, 0i32)

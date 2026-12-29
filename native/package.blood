@@ -1,6 +1,6 @@
 Package {
     name: "redshot_native"
-    version: "0.3.0"
+    version: "0.3.1"
     deps: [
         Dep { name: "redshot_core" }
     ]
@@ -46,6 +46,30 @@ Package {
                 "windowscodecs",
                 "winmm",
                 "shlwapi"
+            ]
+        }
+        linux: Link {
+            c_sources: [
+                "c/linux/rs_linux_io.c",
+                "c/linux/rs_linux_vulkan.c",
+                "c/linux/rs_linux_capture.c",
+                "c/linux/rs_linux_editor.c",
+                "c/linux/rs_linux_os.c"
+            ]
+            include_dirs: ["c", "c/linux"]
+            c_flags: [
+                "-O3",
+                "-D_GNU_SOURCE",
+                "-DVK_NO_PROTOTYPES",
+                "-Wno-unused-parameter",
+                "-Wno-sign-compare",
+                "-Wno-implicit-fallthrough",
+                "-Wno-missing-field-initializers"
+            ]
+            libs: [
+                "dl",
+                "m",
+                "pthread"
             ]
         }
     } }

@@ -19,6 +19,7 @@
 #define WM_RS_TRAY              (WM_APP + 101)
 #define WM_RS_NOTIFY            (WM_APP + 102)
 #define WM_RS_SHUTDOWN          (WM_APP + 105)
+#define WM_RS_RECLAIM_PRTSCN    (WM_APP + 106)
 
 #define IDM_CAP_REGION          2001
 #define IDM_CAP_WINDOW          2002
@@ -27,6 +28,7 @@
 #define IDM_CAP_OCR             2005
 #define IDM_OPEN_EDITOR         2006
 #define IDM_OPEN_FOLDER         2007
+#define IDM_CLAIM_PRTSCN        2008
 #define IDM_MODE_ASK            2010
 #define IDM_MODE_EDITOR         2011
 #define IDM_MODE_CLIPBOARD      2012
@@ -251,6 +253,10 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             AppendMenuW(sub, MF_STRING, IDM_MODE_COPY_SAVE, L"Copy + Quick Save");
             AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, L"After Capture");
 
+            if (!rs_os_prtscn_registered()) {
+                AppendMenuW(menu, MF_STRING, IDM_CLAIM_PRTSCN, L"Claim PrintScreen Key (Disable Win11 Snipping)");
+            }
+
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, IDM_QUIT, L"Exit Redshot");
 
@@ -270,6 +276,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             case IDM_CAP_LAST:       push_cmd(RS_CMD_CAPTURE_LAST_REGION, 0); break;
             case IDM_OPEN_EDITOR:    push_cmd(RS_CMD_OPEN_EDITOR, 0); break;
             case IDM_OPEN_FOLDER:    push_cmd(RS_CMD_OPEN_FOLDER, 0); break;
+            case IDM_CLAIM_PRTSCN:   rs_os_claim_prtscn(); break;
             case IDM_MODE_ASK:       push_cmd(RS_CMD_SET_POST_ACTION, 0); break;
             case IDM_MODE_EDITOR:    push_cmd(RS_CMD_SET_POST_ACTION, 1); break;
             case IDM_MODE_CLIPBOARD: push_cmd(RS_CMD_SET_POST_ACTION, 2); break;
@@ -298,6 +305,13 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
         return 0;
+
+    case WM_RS_RECLAIM_PRTSCN: {
+        UnregisterHotKey(hwnd, HK_REGION);
+        BOOL prt = RegisterHotKey(hwnd, HK_REGION, MOD_NOREPEAT, VK_SNAPSHOT);
+        InterlockedExchange(&g_prtscn_ok, prt ? 1 : 0);
+        return prt ? 1 : 0;
+    }
 
     case WM_RS_SHUTDOWN:
         PostQuitMessage(0);
@@ -333,7 +347,7 @@ static DWORD WINAPI pump_thread_proc(LPVOID arg) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_RS_TRAY;
         nid.hIcon = rs_os_get_app_icon(0);
-        wcsncpy(nid.szTip, L"Redshot v0.3.0 — PrintScreen / Ctrl+Alt+S", 127);
+        wcsncpy(nid.szTip, L"Redshot v0.3.1 — PrintScreen / Ctrl+Alt+S", 127);
         if (Shell_NotifyIconW(NIM_ADD, &nid)) {
             g_tray_added = 1;
         }
@@ -414,6 +428,22 @@ void rs_os_tray_notify(const uint8_t *title, size_t tlen, const uint8_t *body, s
 
 int32_t rs_os_prtscn_registered(void) {
     return (int32_t)InterlockedCompareExchange(&g_prtscn_ok, 0, 0);
+}
+
+int32_t rs_os_claim_prtscn(void) {
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Keyboard", 0, NULL, 0,
+                        KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        DWORD zero = 0;
+        RegSetValueExW(hk, L"PrintScreenKeyForSnippingEnabled", 0, REG_DWORD,
+                       (const BYTE *)&zero, sizeof(zero));
+        RegCloseKey(hk);
+    }
+    if (g_tray_hwnd != NULL && IsWindow(g_tray_hwnd)) {
+        LRESULT r = SendMessageW(g_tray_hwnd, WM_RS_RECLAIM_PRTSCN, 0, 0);
+        return (r != 0) ? 1 : 0;
+    }
+    return rs_os_prtscn_registered();
 }
 
 int32_t rs_os_local_appdata(uint8_t *out_buf, size_t out_cap) {

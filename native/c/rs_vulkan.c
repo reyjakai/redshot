@@ -29,6 +29,7 @@ typedef struct RsVkCtx {
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR    GetPhysicalDeviceSurfaceSupportKHR;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR;
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR    GetPhysicalDeviceSurfaceFormatsKHR;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR GetPhysicalDeviceSurfacePresentModesKHR;
 
     // Device functions
     PFN_vkDestroyDevice             DestroyDevice;
@@ -213,6 +214,25 @@ static int recreate_swapchain(RsVkCtx *c, uint32_t req_w, uint32_t req_h) {
     if (caps.maxImageCount > 0 && want_imgs > caps.maxImageCount) want_imgs = caps.maxImageCount;
     if (want_imgs > 8) want_imgs = 8;
 
+    // Prefer MAILBOX (tear-free, zero VSync input stall) -> IMMEDIATE -> FIFO
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    uint32_t pm_n = 0;
+    if (c->GetPhysicalDeviceSurfacePresentModesKHR &&
+        c->GetPhysicalDeviceSurfacePresentModesKHR(c->phys_dev, c->surface, &pm_n, NULL) == VK_SUCCESS && pm_n > 0) {
+        VkPresentModeKHR pms[16];
+        if (pm_n > 16) pm_n = 16;
+        if (c->GetPhysicalDeviceSurfacePresentModesKHR(c->phys_dev, c->surface, &pm_n, pms) == VK_SUCCESS) {
+            int has_imm = 0;
+            for (uint32_t i = 0; i < pm_n; i++) {
+                if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) { present_mode = VK_PRESENT_MODE_MAILBOX_KHR; break; }
+                if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) has_imm = 1;
+            }
+            if (present_mode == VK_PRESENT_MODE_FIFO_KHR && has_imm) {
+                present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            }
+        }
+    }
+
     VkSwapchainKHR old_sc = c->swapchain;
     VkSwapchainCreateInfoKHR sci;
     ZeroMemory(&sci, sizeof(sci));
@@ -228,7 +248,7 @@ static int recreate_swapchain(RsVkCtx *c, uint32_t req_w, uint32_t req_h) {
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    sci.presentMode = present_mode;
     sci.clipped = VK_TRUE;
     sci.oldSwapchain = old_sc;
 
@@ -294,6 +314,7 @@ RsVkCtx *rs_vk_create(HWND hwnd, uint32_t w, uint32_t h) {
     LOAD_INST(c, GetPhysicalDeviceSurfaceSupportKHR);
     LOAD_INST(c, GetPhysicalDeviceSurfaceCapabilitiesKHR);
     LOAD_INST(c, GetPhysicalDeviceSurfaceFormatsKHR);
+    LOAD_INST(c, GetPhysicalDeviceSurfacePresentModesKHR);
 
     VkWin32SurfaceCreateInfoKHR srf;
     ZeroMemory(&srf, sizeof(srf));

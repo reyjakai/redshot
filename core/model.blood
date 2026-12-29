@@ -4,7 +4,7 @@ namespace redshot_core
 // Redshot Core Domain Model, Editor Document, Undo/Redo & Config
 // ============================================================================
 
-pub const APP_VERSION: str = "0.3.0"
+pub const APP_VERSION: str = "0.3.1"
 pub const APP_NAME: str = "Redshot"
 
 @derive(Copy, Eq, std.Json)
@@ -172,7 +172,7 @@ pub fn Annotation.translate(a: Annotation, dx: i32, dy: i32) -> Annotation {
 pub struct DocSnapshot {
     pub w: u32
     pub h: u32
-    pub rgba: Vec<u8>
+    pub rgba: Option<Vec<u8>>
     pub annotations: Vec<Annotation>
     pub next_step_num: u32
 }
@@ -247,17 +247,17 @@ pub fn EditorDoc.can_redo(doc: EditorDoc) -> bool {
     !doc.redo_stack.is_empty()
 }
 
-priv fn EditorDoc.make_snapshot(doc: EditorDoc) -> DocSnapshot {
+priv fn EditorDoc.make_snapshot(doc: EditorDoc, save_pixels: bool) -> DocSnapshot {
     DocSnapshot {
         w: doc.base_w,
         h: doc.base_h,
-        rgba: clone_bytes(doc.base_rgba.view_of()),
+        rgba: if save_pixels { .Some(clone_bytes(doc.base_rgba.view_of())) } else { .None },
         annotations: clone_annotations(doc.annotations.view_of()),
         next_step_num: doc.next_step_num,
     }
 }
 
-priv fn EditorDoc.push_undo(mut doc: EditorDoc) {
+priv fn EditorDoc.push_undo(mut doc: EditorDoc, save_pixels: bool) {
     // Cap history at 24 snapshots to keep memory bounded even on 4K captures
     if doc.undo_stack.len() >= 24u64 {
         let _: bool = try {
@@ -267,13 +267,13 @@ priv fn EditorDoc.push_undo(mut doc: EditorDoc) {
             std.NotFound { .. } => false,
         }
     }
-    let snap: DocSnapshot = doc.make_snapshot()
+    let snap: DocSnapshot = doc.make_snapshot(save_pixels)
     doc.undo_stack.push(move snap)
     doc.redo_stack.clear()
 }
 
 pub fn EditorDoc.add_annotation(mut doc: EditorDoc, move ann: Annotation) {
-    doc.push_undo()
+    doc.push_undo(false)
     let is_step: bool = ann.tool == .StepBadge
     doc.annotations.push(move ann)
     if is_step {
@@ -286,7 +286,7 @@ pub fn EditorDoc.clear_annotations(mut doc: EditorDoc) -> bool {
     if doc.annotations.is_empty() {
         return false
     }
-    doc.push_undo()
+    doc.push_undo(false)
     doc.annotations.clear()
     doc.next_step_num = 1u32
     doc.dirty = true
@@ -304,7 +304,7 @@ pub fn EditorDoc.apply_crop(mut doc: EditorDoc, raw_rect: RectI) -> bool {
     if r.x == 0 && r.y == 0 && r.w.to_u32() == doc.base_w && r.h.to_u32() == doc.base_h {
         return false
     }
-    doc.push_undo()
+    doc.push_undo(true)
 
     let nw: u32 = r.w.to_u32()
     let nh: u32 = r.h.to_u32()
@@ -341,7 +341,7 @@ pub fn EditorDoc.apply_beautify(mut doc: EditorDoc) -> bool {
     if !doc.has_image() {
         return false
     }
-    doc.push_undo()
+    doc.push_undo(true)
     let flattened: Vec<u8> = composite_document(doc)
     let pad: u32 = 48u32
     let (bw, bh, framed): (u32, u32, Vec<u8>) = render_beautify_frame(doc.base_w, doc.base_h, flattened.view_of(), pad, 14u32)
@@ -362,11 +362,14 @@ pub fn EditorDoc.undo(mut doc: EditorDoc) -> bool {
     let .Some(prev) = move prev_opt else {
         return false
     }
-    let cur: DocSnapshot = doc.make_snapshot()
+    let has_px: bool = prev.rgba is .Some(_)
+    let cur: DocSnapshot = doc.make_snapshot(has_px)
     doc.redo_stack.push(move cur)
-    doc.base_w = prev.w
-    doc.base_h = prev.h
-    doc.base_rgba = move prev.rgba
+    if prev.rgba is .Some(px) {
+        doc.base_w = prev.w
+        doc.base_h = prev.h
+        doc.base_rgba = move px
+    }
     doc.annotations = move prev.annotations
     doc.next_step_num = prev.next_step_num
     doc.dirty = true
@@ -382,11 +385,14 @@ pub fn EditorDoc.redo(mut doc: EditorDoc) -> bool {
     let .Some(next) = move next_opt else {
         return false
     }
-    let cur: DocSnapshot = doc.make_snapshot()
+    let has_px: bool = next.rgba is .Some(_)
+    let cur: DocSnapshot = doc.make_snapshot(has_px)
     doc.undo_stack.push(move cur)
-    doc.base_w = next.w
-    doc.base_h = next.h
-    doc.base_rgba = move next.rgba
+    if next.rgba is .Some(px) {
+        doc.base_w = next.w
+        doc.base_h = next.h
+        doc.base_rgba = move px
+    }
     doc.annotations = move next.annotations
     doc.next_step_num = next.next_step_num
     doc.dirty = true
@@ -420,11 +426,27 @@ pub struct AppConfig {
     pub window_maximized: bool
 }
 
+/// Joins a directory path and child segment using the directory's native separator.
+pub fn join_path(dir: str, child: str) -> str {
+    if dir.is_empty() {
+        return child.clone()
+    }
+    if child.is_empty() {
+        return dir.clone()
+    }
+    let sep: str = if dir.contains("\\") { "\\" } else { "/" }
+    if dir.ends_with("\\") || dir.ends_with("/") {
+        "${dir}${child}"
+    } else {
+        "${dir}${sep}${child}"
+    }
+}
+
 pub fn AppConfig.default_for(pictures_dir: str) -> AppConfig {
     let dir: str = if pictures_dir.is_empty() {
         "Screenshots"
     } else {
-        "${pictures_dir}\\Redshot"
+        join_path(pictures_dir, "Redshot")
     }
     AppConfig {
         save_dir: dir,

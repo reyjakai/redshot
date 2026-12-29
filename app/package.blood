@@ -1,6 +1,6 @@
 Package {
     name: "redshot_app"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "redshot_app.main"
     deps: [
         Dep { name: "redshot_core" }

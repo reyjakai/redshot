@@ -4,7 +4,7 @@ namespace redshot_app
 // Redshot v0.2.0 Entry Point — Pure-Win32 Lazy Tray Daemon + Vulkan 1.3 Editor
 // ============================================================================
 
-pub const APP_WINDOW_TITLE: str = "Redshot v0.3.0 — Vulkan Screenshot Editor"
+pub const APP_WINDOW_TITLE: str = "Redshot v0.3.1 — Vulkan Screenshot Editor"
 pub const SINGLE_INSTANCE_MUTEX: str = "Local\\RedshotSingleInstanceMutex"
 
 priv fn handle_tray_cmd(mut s: AppState, cmd: i32, arg: i32) needs {
@@ -138,6 +138,13 @@ priv fn handle_editor_event(mut s: AppState, ev: i32, a0: i32, a1: i32, a2: i32,
         s.config.start_with_windows = !s.config.start_with_windows
         redshot_native.set_autostart(s.config.start_with_windows)
         s.config_dirty = true
+    } else if ev == redshot_native.EV_CLAIM_PRTSCN {
+        let ok: bool = redshot_native.claim_prtscn()
+        if ok {
+            s.status_msg = "PrintScreen claimed! Press PrintScreen anytime to capture."
+        } else {
+            s.status_msg = "Disabled Win11 Snipping hijack — close other capture apps if PrintScreen is still busy"
+        }
     } else if ev == redshot_native.EV_SET_POST_ACTION {
         let act: redshot_core.PostCaptureAction = if a0 == 1 {
             .OpenEditor
@@ -172,7 +179,7 @@ priv fn handle_editor_event(mut s: AppState, ev: i32, a0: i32, a1: i32, a2: i32,
                 stroke_width: s.stroke_width,
                 points: [], text: "", step_num: n, intensity: 0u32,
             })
-            s.recomposite()
+            s.composite_last_annotation()
             s.status_msg = "Placed step #${n}"
         } else if tool == .Text {
             let txt: str = if s.text_draft.is_empty() { "NOTE" } else { s.text_draft.clone() }
@@ -183,7 +190,7 @@ priv fn handle_editor_event(mut s: AppState, ev: i32, a0: i32, a1: i32, a2: i32,
                 stroke_width: s.stroke_width,
                 points: [], text: move txt, step_num: 0u32, intensity: 0u32,
             })
-            s.recomposite()
+            s.composite_last_annotation()
             s.status_msg = "Stamped text callout"
         } else {
             let pts: Vec<redshot_core.Pt> = if tool == .Freehand {
@@ -201,7 +208,7 @@ priv fn handle_editor_event(mut s: AppState, ev: i32, a0: i32, a1: i32, a2: i32,
                     stroke_width: s.stroke_width,
                     points: move pts, text: "", step_num: 0u32, intensity: s.censor_strength,
                 })
-                s.recomposite()
+                s.composite_last_annotation()
                 s.status_msg = "${s.doc.annotations.len()} annotation(s)"
             }
         }
@@ -248,14 +255,33 @@ pub fn main() -> u8 {
         let args: Vec<str> = std.os.args()
         let start_in_tray: bool = false
         let bench_overlay: bool = false
+        let oneshot_mode: Option<redshot_core.CaptureMode> = .None
+        let oneshot_ocr: bool = false
         let smoke_shot: Option<str> = .None
         let i: u64 = 0u64
         while i < args.len() {
-            if args[i] == "--tray" {
+            let a: str = args[i]
+            if a == "--help" || a == "-h" {
+                std.sys.Stdio.eprintln("Redshot v${redshot_core.APP_VERSION} — Native Blood + Vulkan Screenshot Editor")
+                std.sys.Stdio.eprintln("Usage: redshot [--tray | --region | --window | --full | --ocr | --version]")
+                return 0u8
+            } else if a == "--version" || a == "-V" {
+                std.sys.Stdio.eprintln("redshot ${redshot_core.APP_VERSION}")
+                return 0u8
+            } else if a == "--tray" {
                 start_in_tray = true
-            } else if args[i] == "--bench-prtscn" {
+            } else if a == "--region" {
+                oneshot_mode = .Some(.Region)
+            } else if a == "--window" {
+                oneshot_mode = .Some(.Window)
+            } else if a == "--full" {
+                oneshot_mode = .Some(.FullScreen)
+            } else if a == "--ocr" {
+                oneshot_mode = .Some(.Region)
+                oneshot_ocr = true
+            } else if a == "--bench-prtscn" {
                 bench_overlay = true
-            } else if args[i] == "--smoke-screenshot" && i + 1u64 < args.len() {
+            } else if a == "--smoke-screenshot" && i + 1u64 < args.len() {
                 smoke_shot = .Some(args[i + 1u64].clone())
                 i += 1u64
             }
@@ -270,6 +296,21 @@ pub fn main() -> u8 {
 
         if smoke_shot is .Some(sp) {
             return run_smoke_test(sp)
+        }
+
+        if oneshot_mode is .Some(cap_mode) {
+            let state: AppState = AppState.new(load_config())
+            state.run_capture(cap_mode, oneshot_ocr)
+            while redshot_native.editor_is_open() && !state.quit_requested {
+                let (ev, a0, a1, a2, a3): (i32, i32, i32, i32, i32) = redshot_native.editor_wait_event()
+                if ev != redshot_native.EV_NONE {
+                    handle_editor_event(mut state, ev, a0, a1, a2, a3)
+                }
+            }
+            if state.config_dirty {
+                save_config(state.config)
+            }
+            return 0u8
         }
 
         if !redshot_native.single_instance_acquire(SINGLE_INSTANCE_MUTEX, APP_WINDOW_TITLE) {

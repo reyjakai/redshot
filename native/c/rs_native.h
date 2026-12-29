@@ -68,6 +68,7 @@ extern "C" {
 #define RS_EV_SET_POST_ACTION       29
 #define RS_EV_SET_FORMAT            30
 #define RS_EV_TEXT_CHANGE           31
+#define RS_EV_CLAIM_PRTSCN          32
 
 // Capture handle API (rs_capture.c)
 void     rs_init_dpi_awareness(void);
@@ -109,6 +110,7 @@ int32_t  rs_os_wait_command(int32_t *out_arg, size_t out_arg_len, uint32_t timeo
 int32_t  rs_os_poll_command(int32_t *out_arg, size_t out_arg_len);
 void     rs_os_tray_notify(const uint8_t *title, size_t tlen, const uint8_t *body, size_t blen);
 int32_t  rs_os_prtscn_registered(void);
+int32_t  rs_os_claim_prtscn(void);
 int32_t  rs_os_local_appdata(uint8_t *out_buf, size_t out_cap);
 int32_t  rs_os_pictures_dir(uint8_t *out_buf, size_t out_cap);
 uint64_t rs_os_local_unix_secs(void);

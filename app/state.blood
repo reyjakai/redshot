@@ -25,9 +25,14 @@ pub struct AppState {
     pub quit_requested: bool
 }
 
-priv fn config_path() -> str needs { redshot_native.RedshotSys } {
+priv fn config_dir() -> str needs { redshot_native.RedshotSys } {
     let base: str = redshot_native.local_appdata()
-    if base.is_empty() { "redshot-config.json" } else { "${base}\\Redshot\\config.json" }
+    if base.is_empty() { "" } else { redshot_core.join_path(base, "Redshot") }
+}
+
+priv fn config_path() -> str needs { redshot_native.RedshotSys } {
+    let dir: str = config_dir()
+    if dir.is_empty() { "redshot-config.json" } else { redshot_core.join_path(dir, "config.json") }
 }
 
 pub fn load_config() -> redshot_core.AppConfig needs { redshot_native.RedshotSys, std.sys.Fs } {
@@ -48,10 +53,10 @@ pub fn load_config() -> redshot_core.AppConfig needs { redshot_native.RedshotSys
 }
 
 pub fn save_config(cfg: redshot_core.AppConfig) needs { redshot_native.RedshotSys, std.sys.Fs } {
-    let base: str = redshot_native.local_appdata()
-    if !base.is_empty() {
+    let dir: str = config_dir()
+    if !dir.is_empty() {
         let _: bool = try {
-            std.sys.Fs.make_dir_all("${base}\\Redshot")?
+            std.sys.Fs.make_dir_all(dir)?
             true
         } catch {
             std.sys.IoError { .. } => false,
@@ -154,6 +159,21 @@ pub fn AppState.recomposite(mut s: AppState) needs { redshot_native.RedshotSys }
         s.rendered_w = s.doc.base_w
         s.rendered_h = s.doc.base_h
     }
+    if redshot_native.editor_is_open() {
+        redshot_native.editor_set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
+    }
+}
+
+/// Fast incremental rasterize for newly appended annotations (zero full-frame copy!).
+pub fn AppState.composite_last_annotation(mut s: AppState) needs { redshot_native.RedshotSys } {
+    let n_anns: u64 = s.doc.annotations.len()
+    if n_anns == 0u64 || s.rendered_w != s.doc.base_w || s.rendered_h != s.doc.base_h || s.rendered_rgba.len() != s.doc.base_rgba.len() {
+        s.recomposite()
+        return
+    }
+    let ann: redshot_core.Annotation = s.doc.annotations[n_anns - 1u64].duplicate()
+    let total: u64 = s.rendered_rgba.len()
+    redshot_core.rasterize_annotation(mut s.rendered_rgba.items.slice_mut(0u64, total), s.rendered_w, s.rendered_h, ann)
     if redshot_native.editor_is_open() {
         redshot_native.editor_set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     }
@@ -273,7 +293,7 @@ pub fn AppState.export_quick_save(mut s: AppState, notify: bool) -> Option<str> 
     let now: u64 = redshot_native.local_unix_secs()
     let fname: str = redshot_core.format_capture_filename(now, s.doc.source_title, s.config.default_format)
     let dir: str = s.config.save_dir
-    let full_path: str = if dir.is_empty() { fname.clone() } else { "${dir}\\${fname}" }
+    let full_path: str = if dir.is_empty() { fname.clone() } else { redshot_core.join_path(dir, fname) }
     let fmt: i32 = fmt_id_from_str(s.config.default_format)
     let ok: bool = redshot_native.save_image(full_path, fmt, s.config.jpeg_quality, s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     if ok {

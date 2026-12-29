@@ -1,5 +1,7 @@
 # Build outputs
 *.exe
+redshot-linux-x86_64
+SHA256SUMS.txt
 *.pdb
 *.obj
 *.lib

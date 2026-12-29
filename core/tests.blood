@@ -175,3 +175,22 @@ test "beautify adds gradient rounded frame and supports undo" {
     assert(doc.undo())
     assert(doc.base_w == 64u32 && doc.base_h == 48u32)
 }
+
+test "cross platform path joining and incremental rasterize" {
+    assert(join_path("C:\\Users\\demo\\Pictures", "Redshot") == "C:\\Users\\demo\\Pictures\\Redshot")
+    assert(join_path("/home/demo/Pictures", "Redshot") == "/home/demo/Pictures/Redshot")
+    assert(join_path("/home/demo/Pictures/", "shot.png") == "/home/demo/Pictures/shot.png")
+    let doc = EditorDoc.from_capture(32u32, 32u32, make_checker_rgba(32u32, 32u32), "Inc")
+    let buf = composite_document(doc)
+    let ann = Annotation {
+        tool: .FilledRect,
+        x0: 4, y0: 4, x1: 12, y1: 12,
+        color: rgb(255u8, 24u8, 64u8),
+        stroke_width: 2u32,
+        points: [], text: "", step_num: 0u32, intensity: 0u32,
+    }
+    let n: u64 = buf.len()
+    rasterize_annotation(mut buf.items.slice_mut(0u64, n), 32u32, 32u32, ann)
+    let idx: u64 = (6u64 * 32u64 + 6u64) * 4u64
+    assert(buf[idx] == 255u8 && buf[idx + 1u64] == 24u8 && buf[idx + 2u64] == 64u8)
+}

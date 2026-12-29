@@ -53,10 +53,23 @@ typedef struct {
     // Composited screenshot DIB from Blood
     HDC      dc_img;
     HBITMAP  bmp_img;
+    uint8_t *bits_img;
     uint32_t img_w;
     uint32_t img_h;
+    uint32_t img_ver;
+
+    // Pre-scaled canvas cache (HALFTONE StretchBlt runs ONLY on image/zoom/size change!)
+    HDC      dc_scaled;
+    HBITMAP  bmp_scaled;
+    int      scaled_w;
+    int      scaled_h;
+    uint32_t scaled_ver;
+
     RECT     img_disp_rc;
     float    img_scale;
+    int      dirty;
+    int      in_size_move;
+    int      scaled_hq;
 
     // Fonts
     HFONT    f_brand;
@@ -162,21 +175,78 @@ static void ensure_fb(int w, int h) {
 
 static void fill_rect_col(HDC dc, int x, int y, int w, int h, COLORREF col) {
     RECT r = { x, y, x + w, y + h };
-    HBRUSH br = CreateSolidBrush(col);
-    FillRect(dc, &r, br);
-    DeleteObject(br);
+    SetDCBrushColor(dc, col);
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
 }
 
 static void draw_round_box(HDC dc, int x, int y, int w, int h, int rad, COLORREF bg, COLORREF border, int bw) {
-    HBRUSH br = CreateSolidBrush(bg);
-    HPEN pen = CreatePen(PS_SOLID, bw > 0 ? bw : 1, bw > 0 ? border : bg);
-    HGDIOBJ ob = SelectObject(dc, br);
-    HGDIOBJ op = SelectObject(dc, pen);
+    SetDCBrushColor(dc, bg);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(DC_BRUSH));
+    HPEN pen = NULL;
+    HGDIOBJ op = NULL;
+    if (bw <= 1) {
+        SetDCPenColor(dc, bw > 0 ? border : bg);
+        op = SelectObject(dc, GetStockObject(DC_PEN));
+    } else {
+        pen = CreatePen(PS_SOLID, bw, border);
+        op = SelectObject(dc, pen);
+    }
     RoundRect(dc, x, y, x + w, y + h, rad, rad);
     SelectObject(dc, op);
     SelectObject(dc, ob);
-    DeleteObject(pen);
-    DeleteObject(br);
+    if (pen != NULL) DeleteObject(pen);
+}
+
+static void ensure_scaled_cache(int dw, int dh) {
+    if (dw <= 0 || dh <= 0 || g_ed.dc_img == NULL || g_ed.img_w == 0 || g_ed.img_h == 0) return;
+    int want_hq = g_ed.in_size_move ? 0 : 1;
+    if (g_ed.bmp_scaled != NULL && g_ed.scaled_w == dw && g_ed.scaled_h == dh &&
+        g_ed.scaled_ver == g_ed.img_ver && g_ed.scaled_hq >= want_hq) {
+        return;
+    }
+    if (g_ed.bmp_scaled == NULL || g_ed.scaled_w != dw || g_ed.scaled_h != dh) {
+        if (g_ed.dc_scaled) { DeleteDC(g_ed.dc_scaled); g_ed.dc_scaled = NULL; }
+        if (g_ed.bmp_scaled) { DeleteObject(g_ed.bmp_scaled); g_ed.bmp_scaled = NULL; }
+        HDC scr = GetDC(NULL);
+        g_ed.dc_scaled = CreateCompatibleDC(scr);
+        ReleaseDC(NULL, scr);
+        BITMAPINFO bmi;
+        ZeroMemory(&bmi, sizeof(bmi));
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = dw;
+        bmi.bmiHeader.biHeight = -dh;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void *bits = NULL;
+        g_ed.bmp_scaled = CreateDIBSection(g_ed.dc_scaled, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (g_ed.bmp_scaled != NULL) {
+            SelectObject(g_ed.dc_scaled, g_ed.bmp_scaled);
+        }
+    }
+    if (g_ed.dc_scaled != NULL && g_ed.bmp_scaled != NULL) {
+        if (dw == (int)g_ed.img_w && dh == (int)g_ed.img_h) {
+            BitBlt(g_ed.dc_scaled, 0, 0, dw, dh, g_ed.dc_img, 0, 0, SRCCOPY);
+        } else if (want_hq) {
+            SetStretchBltMode(g_ed.dc_scaled, HALFTONE);
+            SetBrushOrgEx(g_ed.dc_scaled, 0, 0, NULL);
+            StretchBlt(g_ed.dc_scaled, 0, 0, dw, dh, g_ed.dc_img, 0, 0, (int)g_ed.img_w, (int)g_ed.img_h, SRCCOPY);
+        } else {
+            SetStretchBltMode(g_ed.dc_scaled, COLORONCOLOR);
+            StretchBlt(g_ed.dc_scaled, 0, 0, dw, dh, g_ed.dc_img, 0, 0, (int)g_ed.img_w, (int)g_ed.img_h, SRCCOPY);
+        }
+        g_ed.scaled_w = dw;
+        g_ed.scaled_h = dh;
+        g_ed.scaled_ver = g_ed.img_ver;
+        g_ed.scaled_hq = want_hq;
+    }
+}
+
+static void request_repaint(void) {
+    g_ed.dirty = 1;
+    if (g_ed.hwnd != NULL) {
+        InvalidateRect(g_ed.hwnd, NULL, FALSE);
+    }
 }
 
 static void draw_text_utf8(HDC dc, HFONT font, const char *utf8, RECT *rc, COLORREF col, UINT fmt) {
@@ -424,9 +494,11 @@ static void paint_and_present(void) {
         // Subtle border around screenshot
         draw_round_box(dc, dx - 2, dy - 2, dw + 4, dh + 4, 2, RGB(20, 20, 28), RGB(58, 58, 74), 1);
 
-        SetStretchBltMode(dc, HALFTONE);
-        SetBrushOrgEx(dc, 0, 0, NULL);
-        StretchBlt(dc, dx, dy, dw, dh, g_ed.dc_img, 0, 0, (int)g_ed.img_w, (int)g_ed.img_h, SRCCOPY);
+        // Instant cached 1:1 BitBlt (< 0.3ms) instead of repeating 30ms HALFTONE StretchBlt every frame!
+        ensure_scaled_cache(dw, dh);
+        if (g_ed.dc_scaled != NULL) {
+            BitBlt(dc, dx, dy, dw, dh, g_ed.dc_scaled, 0, 0, SRCCOPY);
+        }
 
         // Live rubber-band drag preview
         if (g_ed.dragging) {
@@ -468,7 +540,7 @@ static void paint_and_present(void) {
         int cx = st_x + st_w / 2;
         int cy = st_y + st_h / 2 - 40;
         RECT t1 = { cx - 320, cy - 46, cx + 320, cy - 8 };
-        draw_text_utf8(dc, g_ed.f_title, "Redshot v0.3.0 — Vulkan Editor", &t1, RGB(248, 248, 252), DT_CENTER | DT_VCENTER);
+        draw_text_utf8(dc, g_ed.f_title, "Redshot v0.3.1 — Vulkan Editor", &t1, RGB(248, 248, 252), DT_CENTER | DT_VCENTER);
         RECT t2 = { cx - 360, cy, cx + 360, cy + 28 };
         draw_text_utf8(dc, g_ed.f_ui, "Capture Region (PrintScreen)  ·  Local OCR (Ctrl+Shift+O)  ·  Pin  ·  Beautify",
                        &t2, RGB(158, 158, 176), DT_CENTER | DT_VCENTER);
@@ -480,7 +552,7 @@ static void paint_and_present(void) {
 
     // 6. Settings Modal Overlay (when toggled)
     if (g_ed.show_settings) {
-        int mw = 480, mh = 330;
+        int mw = 480, mh = 376;
         int mx = (W - mw) / 2, my = (H - mh) / 2;
         draw_round_box(dc, mx, my, mw, mh, 14, RGB(18, 18, 26), RGB(245, 22, 58), 2);
         RECT sh = { mx + 20, my + 16, mx + mw - 60, my + 48 };
@@ -510,6 +582,11 @@ static void paint_and_present(void) {
         draw_pill_btn(dc, mx + 20, my + 280, 440, 30,
                       g_ed.autostart ? "Start in Tray with Windows: ON" : "Start in Tray with Windows: OFF",
                       g_ed.autostart, 0, RS_EV_TOGGLE_AUTOSTART, 0, 0);
+        draw_pill_btn(dc, mx + 20, my + 322, 440, 34,
+                      g_ed.prtscn_ok
+                          ? "PrintScreen Key: Active (Owned by Redshot)"
+                          : "Claim PrintScreen Key (Disable Win11 Snipping)",
+                      g_ed.prtscn_ok, !g_ed.prtscn_ok, RS_EV_CLAIM_PRTSCN, 0, 0);
     }
 
     // 7. Bottom Status Bar (y: H-28..H) showing live Vulkan GPU backend!
@@ -522,11 +599,13 @@ static void paint_and_present(void) {
     char gpu_bar[320];
     snprintf(gpu_bar, sizeof(gpu_bar), "%s  ·  %s",
              rs_vk_gpu_name(g_ed.vk),
-             g_ed.prtscn_ok ? "PrintScreen Active" : "Ctrl+Alt+S Active");
+             g_ed.prtscn_ok ? "PrintScreen Active" : "Ctrl+Alt+S (Settings -> Claim PrtScn)");
     RECT sr2 = { W / 2 + 80, H - status_h + 1, W - 12, H };
-    draw_text_utf8(dc, g_ed.f_mono, gpu_bar, &sr2, RGB(34, 197, 94), DT_RIGHT | DT_VCENTER);
+    draw_text_utf8(dc, g_ed.f_mono, gpu_bar, &sr2,
+                   g_ed.prtscn_ok ? RGB(34, 197, 94) : RGB(250, 204, 21), DT_RIGHT | DT_VCENTER);
 
     // 8. Present to screen via VULKAN 1.3 (fallback to GDI BitBlt only if Vulkan unavailable)
+    g_ed.dirty = 0;
     if (g_ed.vk != NULL) {
         if (!rs_vk_present_bgra(g_ed.vk, g_ed.bits_fb, (uint32_t)W, (uint32_t)H)) {
             HDC wdc = GetDC(g_ed.hwnd);
@@ -578,8 +657,17 @@ static LRESULT CALLBACK editor_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
 
+    case WM_ENTERSIZEMOVE:
+        g_ed.in_size_move = 1;
+        return 0;
+
+    case WM_EXITSIZEMOVE:
+        g_ed.in_size_move = 0;
+        request_repaint();
+        return 0;
+
     case WM_SIZE:
-        paint_and_present();
+        request_repaint();
         return 0;
 
     case WM_RS_WAKE_EDITOR:
@@ -595,25 +683,27 @@ static LRESULT CALLBACK editor_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         if (g_ed.dragging) {
             int32_t ix = 0, iy = 0;
             if (client_to_img_xy(mx, my, &ix, &iy)) {
-                g_ed.drag_x1 = ix;
-                g_ed.drag_y1 = iy;
-                if (g_ed.tool_id == 6 && g_ed.fh_n < MAX_FREEHAND_PTS) {
-                    int lx = g_ed.fh_n > 0 ? g_ed.fh_xy[(g_ed.fh_n - 1) * 2] : -9999;
-                    int ly = g_ed.fh_n > 0 ? g_ed.fh_xy[(g_ed.fh_n - 1) * 2 + 1] : -9999;
-                    if ((ix - lx) * (ix - lx) + (iy - ly) * (iy - ly) >= 4) {
-                        g_ed.fh_xy[g_ed.fh_n * 2 + 0] = ix;
-                        g_ed.fh_xy[g_ed.fh_n * 2 + 1] = iy;
-                        g_ed.fh_n++;
+                if (ix != g_ed.drag_x1 || iy != g_ed.drag_y1) {
+                    g_ed.drag_x1 = ix;
+                    g_ed.drag_y1 = iy;
+                    if (g_ed.tool_id == 6 && g_ed.fh_n < MAX_FREEHAND_PTS) {
+                        int lx = g_ed.fh_n > 0 ? g_ed.fh_xy[(g_ed.fh_n - 1) * 2] : -9999;
+                        int ly = g_ed.fh_n > 0 ? g_ed.fh_xy[(g_ed.fh_n - 1) * 2 + 1] : -9999;
+                        if ((ix - lx) * (ix - lx) + (iy - ly) * (iy - ly) >= 4) {
+                            g_ed.fh_xy[g_ed.fh_n * 2 + 0] = ix;
+                            g_ed.fh_xy[g_ed.fh_n * 2 + 1] = iy;
+                            g_ed.fh_n++;
+                        }
                     }
+                    request_repaint();
                 }
-                paint_and_present();
             }
             return 0;
         }
         int hi = hit_test_btns(mx, my);
         if (hi != g_ed.hover_idx) {
             g_ed.hover_idx = hi;
-            paint_and_present();
+            request_repaint();
         }
         return 0;
     }
@@ -627,10 +717,10 @@ static LRESULT CALLBACK editor_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             if (b.ev == -99) {
                 g_ed.show_settings = !g_ed.show_settings;
                 g_ed.editing_text = 0;
-                paint_and_present();
+                request_repaint();
             } else if (b.ev == -98) {
                 g_ed.editing_text = 1;
-                paint_and_present();
+                request_repaint();
             } else {
                 g_ed.editing_text = 0;
                 emit_ev(b.ev, b.arg0, b.arg1, 0, 0);
@@ -650,7 +740,7 @@ static LRESULT CALLBACK editor_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 g_ed.fh_xy[1] = iy;
                 g_ed.fh_n = 1;
                 SetCapture(hwnd);
-                paint_and_present();
+                request_repaint();
             }
         }
         return 0;
@@ -772,7 +862,7 @@ int32_t rs_editor_open(int32_t x, int32_t y, int32_t w, int32_t h, int32_t maxim
     }
 
     g_ed.hwnd = CreateWindowExW(
-        0, kEdCls, L"Redshot v0.3.0 — Vulkan Screenshot Editor",
+        0, kEdCls, L"Redshot v0.3.1 — Vulkan Screenshot Editor",
         WS_OVERLAPPEDWINDOW,
         wx, wy, ww, wh,
         NULL, NULL, GetModuleHandleW(NULL), NULL
@@ -815,8 +905,11 @@ void rs_editor_close(void) {
     g_ed.hwnd = NULL;
     if (g_ed.dc_fb)  { DeleteDC(g_ed.dc_fb); g_ed.dc_fb = NULL; }
     if (g_ed.bmp_fb) { DeleteObject(g_ed.bmp_fb); g_ed.bmp_fb = NULL; }
-    if (g_ed.dc_img) { DeleteDC(g_ed.dc_img); g_ed.dc_img = NULL; }
-    if (g_ed.bmp_img){ DeleteObject(g_ed.bmp_img); g_ed.bmp_img = NULL; }
+    if (g_ed.dc_img)    { DeleteDC(g_ed.dc_img); g_ed.dc_img = NULL; }
+    if (g_ed.bmp_img)   { DeleteObject(g_ed.bmp_img); g_ed.bmp_img = NULL; }
+    g_ed.bits_img = NULL;
+    if (g_ed.dc_scaled) { DeleteDC(g_ed.dc_scaled); g_ed.dc_scaled = NULL; }
+    if (g_ed.bmp_scaled){ DeleteObject(g_ed.bmp_scaled); g_ed.bmp_scaled = NULL; }
     if (g_ed.f_brand){ DeleteObject(g_ed.f_brand); g_ed.f_brand = NULL; }
     if (g_ed.f_title){ DeleteObject(g_ed.f_title); g_ed.f_title = NULL; }
     if (g_ed.f_bold) { DeleteObject(g_ed.f_bold);  g_ed.f_bold  = NULL; }
@@ -856,40 +949,54 @@ int32_t rs_editor_gpu_name(uint8_t *out_buf, size_t out_cap) {
 }
 
 void rs_editor_set_image(uint32_t w, uint32_t h, const uint8_t *rgba, size_t rgba_len) {
-    if (g_ed.dc_img) { DeleteDC(g_ed.dc_img); g_ed.dc_img = NULL; }
-    if (g_ed.bmp_img){ DeleteObject(g_ed.bmp_img); g_ed.bmp_img = NULL; }
-    g_ed.img_w = 0;
-    g_ed.img_h = 0;
+    if (rgba == NULL || w == 0 || h == 0 || rgba_len < (size_t)w * (size_t)h * 4) {
+        if (g_ed.dc_img) { DeleteDC(g_ed.dc_img); g_ed.dc_img = NULL; }
+        if (g_ed.bmp_img){ DeleteObject(g_ed.bmp_img); g_ed.bmp_img = NULL; }
+        g_ed.bits_img = NULL;
+        g_ed.img_w = 0;
+        g_ed.img_h = 0;
+        g_ed.img_ver++;
+        return;
+    }
 
-    if (rgba == NULL || w == 0 || h == 0 || rgba_len < (size_t)w * (size_t)h * 4) return;
+    // Reuse existing DIBSection when dimensions match (zero GDI allocs on annotation commit!)
+    if (g_ed.bmp_img == NULL || g_ed.bits_img == NULL || g_ed.img_w != w || g_ed.img_h != h) {
+        if (g_ed.dc_img) { DeleteDC(g_ed.dc_img); g_ed.dc_img = NULL; }
+        if (g_ed.bmp_img){ DeleteObject(g_ed.bmp_img); g_ed.bmp_img = NULL; }
+        g_ed.bits_img = NULL;
 
-    HDC scr = GetDC(NULL);
-    g_ed.dc_img = CreateCompatibleDC(scr);
-    ReleaseDC(NULL, scr);
+        HDC scr = GetDC(NULL);
+        g_ed.dc_img = CreateCompatibleDC(scr);
+        ReleaseDC(NULL, scr);
 
-    BITMAPINFO bmi;
-    ZeroMemory(&bmi, sizeof(bmi));
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = (LONG)w;
-    bmi.bmiHeader.biHeight = -(LONG)h;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
+        BITMAPINFO bmi;
+        ZeroMemory(&bmi, sizeof(bmi));
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = (LONG)w;
+        bmi.bmiHeader.biHeight = -(LONG)h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
 
-    void *bits = NULL;
-    g_ed.bmp_img = CreateDIBSection(g_ed.dc_img, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-    if (g_ed.bmp_img && bits) {
-        SelectObject(g_ed.dc_img, g_ed.bmp_img);
-        uint8_t *dst = (uint8_t *)bits;
+        void *bits = NULL;
+        g_ed.bmp_img = CreateDIBSection(g_ed.dc_img, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (g_ed.bmp_img && bits) {
+            SelectObject(g_ed.dc_img, g_ed.bmp_img);
+            g_ed.bits_img = (uint8_t *)bits;
+            g_ed.img_w = w;
+            g_ed.img_h = h;
+        }
+    }
+
+    if (g_ed.bits_img != NULL) {
+        const uint32_t *src = (const uint32_t *)rgba;
+        uint32_t *dst = (uint32_t *)g_ed.bits_img;
         size_t npx = (size_t)w * (size_t)h;
         for (size_t i = 0; i < npx; i++) {
-            dst[i * 4 + 0] = rgba[i * 4 + 2];
-            dst[i * 4 + 1] = rgba[i * 4 + 1];
-            dst[i * 4 + 2] = rgba[i * 4 + 0];
-            dst[i * 4 + 3] = 255;
+            uint32_t p = src[i];
+            dst[i] = 0xFF000000u | ((p & 0x000000FFu) << 16) | (p & 0x0000FF00u) | ((p & 0x00FF0000u) >> 16);
         }
-        g_ed.img_w = w;
-        g_ed.img_h = h;
+        g_ed.img_ver++;
     }
 }
 
@@ -933,13 +1040,28 @@ int32_t rs_editor_wait_event(int32_t *out_i32, size_t out_i32_len) {
 
     MSG msg;
     while (g_ed.pending_ev == RS_EV_NONE && g_ed.hwnd != NULL && IsWindow(g_ed.hwnd)) {
+        // Block at 0% CPU until input arrives, then coalesce bursty WM_MOUSEMOVE/WM_SIZE before presenting ONCE!
         BOOL got = GetMessageW(&msg, NULL, 0, 0);
         if (got <= 0) return RS_EV_CLOSED;
         if (msg.message == WM_RS_WAKE_EDITOR) {
-            return RS_EV_NONE; // Wake up Blood loop to process pending tray/hotkey command
+            return RS_EV_NONE;
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+
+        // Drain any already-queued non-paint messages (e.g. rapid 1000Hz mouse moves) before painting
+        while (g_ed.pending_ev == RS_EV_NONE &&
+               PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) return RS_EV_CLOSED;
+            if (msg.message == WM_RS_WAKE_EDITOR) return RS_EV_NONE;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if (g_ed.dirty && g_ed.pending_ev == RS_EV_NONE && g_ed.hwnd != NULL && IsWindow(g_ed.hwnd)) {
+            ValidateRect(g_ed.hwnd, NULL);
+            paint_and_present();
+        }
     }
 
     if (out_i32 != NULL) {

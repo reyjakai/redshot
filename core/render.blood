@@ -667,6 +667,27 @@ priv fn draw_text_callout(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
     draw_bitmap_text(mut buf, w, h, ann.text, ann.x0, ann.y0, sc, rgb(250u8, 250u8, 255u8))
 }
 
+/// Rasterizes a single annotation onto an existing RGBA8 buffer in place (incremental O(bbox) fast path!).
+pub fn rasterize_annotation(mut buf: [u8], w: u32, h: u32, ann: Annotation) {
+    match ann.tool {
+        .Pixelate => apply_pixelate(mut buf, w, h, ann),
+        .Blur => apply_blur(mut buf, w, h, ann),
+        .Highlight => draw_highlight(mut buf, w, h, ann),
+        .FilledRect => draw_rect_filled(mut buf, w, h, ann),
+        .Rectangle => draw_rect_stroke(mut buf, w, h, ann),
+        .Ellipse => draw_ellipse_stroke(mut buf, w, h, ann),
+        .Line => {
+            let rad: f32 = std.num.max<f32>(1.2f32, ann.stroke_width.to_f32() * 0.5f32)
+            draw_capsule_aa(mut buf, w, h, ann.x0.to_f32(), ann.y0.to_f32(), ann.x1.to_f32(), ann.y1.to_f32(), rad, ann.color)
+        },
+        .Arrow => draw_arrow(mut buf, w, h, ann),
+        .Freehand => draw_freehand(mut buf, w, h, ann),
+        .StepBadge => draw_step_badge(mut buf, w, h, ann),
+        .Text => draw_text_callout(mut buf, w, h, ann),
+        .Crop => {},
+    }
+}
+
 /// Renders the entire `EditorDoc` (base screenshot + all annotations in order) into a fresh RGBA8 buffer.
 pub fn composite_document(doc: EditorDoc) -> Vec<u8> {
     if !doc.has_image() {
@@ -683,23 +704,7 @@ pub fn composite_document(doc: EditorDoc) -> Vec<u8> {
     let h: u32 = doc.base_h
     let n: u64 = out.len()
     for ann in doc.annotations {
-        match ann.tool {
-            .Pixelate => apply_pixelate(mut out.items.slice_mut(0u64, n), w, h, ann),
-            .Blur => apply_blur(mut out.items.slice_mut(0u64, n), w, h, ann),
-            .Highlight => draw_highlight(mut out.items.slice_mut(0u64, n), w, h, ann),
-            .FilledRect => draw_rect_filled(mut out.items.slice_mut(0u64, n), w, h, ann),
-            .Rectangle => draw_rect_stroke(mut out.items.slice_mut(0u64, n), w, h, ann),
-            .Ellipse => draw_ellipse_stroke(mut out.items.slice_mut(0u64, n), w, h, ann),
-            .Line => {
-                let rad: f32 = std.num.max<f32>(1.2f32, ann.stroke_width.to_f32() * 0.5f32)
-                draw_capsule_aa(mut out.items.slice_mut(0u64, n), w, h, ann.x0.to_f32(), ann.y0.to_f32(), ann.x1.to_f32(), ann.y1.to_f32(), rad, ann.color)
-            },
-            .Arrow => draw_arrow(mut out.items.slice_mut(0u64, n), w, h, ann),
-            .Freehand => draw_freehand(mut out.items.slice_mut(0u64, n), w, h, ann),
-            .StepBadge => draw_step_badge(mut out.items.slice_mut(0u64, n), w, h, ann),
-            .Text => draw_text_callout(mut out.items.slice_mut(0u64, n), w, h, ann),
-            .Crop => {},
-        }
+        rasterize_annotation(mut out.items.slice_mut(0u64, n), w, h, ann)
     }
     out
 }
