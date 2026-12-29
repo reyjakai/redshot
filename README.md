@@ -10,9 +10,10 @@
     <img src="https://img.shields.io/badge/PRINTSCREEN-3.96%20ms-22C55E?style=for-the-badge" alt="3.96 ms PrintScreen" />
   </a>
   <a href="https://github.com/reyjakai/redshot/releases/latest">
-    <img src="https://img.shields.io/badge/SIZE-538%20KiB-22C55E?style=for-the-badge" alt="538 KiB Standalone Exe" />
+    <img src="https://img.shields.io/badge/SIZE-551%20KiB-22C55E?style=for-the-badge" alt="551 KiB Standalone Binary" />
   </a>
   <img src="https://img.shields.io/badge/TRAY%20RAM-3.4%20MB-22C55E?style=for-the-badge" alt="3.4 MB Private RAM" />
+  <img src="https://img.shields.io/badge/PLATFORM-WINDOWS%20%7C%20LINUX-3B82F6?style=for-the-badge" alt="Windows and Linux" />
   <img src="https://img.shields.io/badge/GPU-VULKAN%201.4-F5163A?style=for-the-badge" alt="Vulkan 1.4" />
   <img src="https://img.shields.io/badge/LANGUAGE-BLOOD%20v0.0.26-181822?style=for-the-badge" alt="Built in Blood" />
   <a href="LICENSE">
@@ -21,12 +22,14 @@
 </p>
 
 <p align="center">
-  <strong>Greenshot rebuilt natively in <a href="https://github.com/anomalyco/blood">Blood</a> + Vulkan 1.4.</strong><br/>
-  Zero Electron. Zero .NET. Zero D3D12. Zero external DLLs. One <strong>506 KiB</strong> standalone Windows <code>.exe</code>.
+  <strong>Greenshot rebuilt natively in <a href="https://github.com/anomalyco/blood">Blood</a> + Vulkan 1.4 — for Windows &amp; Linux.</strong><br/>
+  Zero Electron. Zero .NET. Zero D3D12. Zero external DLLs. One <strong>~550 KiB</strong> standalone native binary.
 </p>
 
 <p align="center">
-  <a href="https://github.com/reyjakai/redshot/releases/latest"><strong>⬇ Download redshot.exe (Windows x64)</strong></a>
+  <a href="#-quick-install"><strong>⬇ Quick Install (Windows &amp; Linux)</strong></a>
+  &nbsp;&nbsp;•&nbsp;&nbsp;
+  <a href="https://github.com/reyjakai/redshot/releases/latest">Releases</a>
   &nbsp;&nbsp;•&nbsp;&nbsp;
   <a href="#-benchmarks-vs-greenshot">Benchmarks</a>
   &nbsp;&nbsp;•&nbsp;&nbsp;
@@ -36,6 +39,34 @@
   &nbsp;&nbsp;•&nbsp;&nbsp;
   <a href="#-build-from-source">Build from Source</a>
 </p>
+
+---
+
+## 📦 Quick Install
+
+### Windows (`x64`) — Recommended 1-Line Install
+Installs to `%LOCALAPPDATA%\Programs\Redshot` with **zero UAC admin prompt**, verifies `SHA256SUMS.txt` (avoiding browser SmartScreen Mark-of-the-Web warnings), disables Windows 11's Snipping Tool `PrintScreen` hijack, creates a Start Menu shortcut + Settings uninstaller, enables tray autostart, and launches immediately:
+
+```powershell
+irm https://raw.githubusercontent.com/reyjakai/redshot/main/install.ps1 | iex
+```
+
+Or install via **[Scoop](https://scoop.sh)**:
+```powershell
+scoop install https://raw.githubusercontent.com/reyjakai/redshot/main/scoop/redshot.json
+```
+
+*Prefer a portable `.exe`? Grab [`redshot.exe`](https://github.com/reyjakai/redshot/releases/latest) directly — open **Settings → Claim PrintScreen Key** inside Redshot to take over `PrintScreen` from Windows 11 Snipping Tool in one click.*
+
+### Linux (`x86_64`) — 1-Line Install
+Standalone **`550 KiB`** ELF binary linked **only against `libc` and `libm`** (dynamically loads `libvulkan.so.1` and `libX11.so.6` at runtime, plus optional `grim`/`slurp`/`wl-copy`/`tesseract` on Wayland):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/reyjakai/redshot/main/install.sh | sh
+```
+
+- **X11**: run `redshot --tray` for global `PrintScreen`, `Alt/Ctrl/Shift+PrintScreen`, `Ctrl+Alt+S`, and `Ctrl+Shift+O` hotkeys.
+- **Wayland** (GNOME / KDE / Hyprland / Sway): bind `PrintScreen` in your desktop shortcut settings to `redshot --region` (and optionally `Ctrl+Shift+O` to `redshot --ocr`).
 
 ---
 
@@ -65,10 +96,10 @@ Measured live on Windows 11 (`5120 × 1440` dual-monitor, `NVIDIA GeForce RTX 40
   <img src="assets/benchmarks.png" alt="Redshot v0.2.0 vs Greenshot Live Benchmarks" width="100%" />
 </p>
 
-| Metric | **Redshot `v0.3.0` (Blood + Vulkan)** | **Greenshot (`.NET`)** | Improvement |
+| Metric | **Redshot `v0.3.1` (Blood + Vulkan)** | **Greenshot (`.NET`)** | Improvement |
 | :--- | :---: | :---: | :---: |
 | **`PrintScreen` → Crosshair** | **`3.96 ms`** *(sub-frame!)* | `~110–160 ms` | **~30× faster** |
-| **Install Size on Disk** | **`0.53 MiB`** (`538 KiB`, 1 file) | `12.85 MiB` (100 files + `.NET`) | **24.4× smaller** |
+| **Install Size on Disk** | **`0.54 MiB`** (`551 KiB` Win / `550 KiB` Linux) | `12.85 MiB` (100 files + `.NET`) | **23.8× smaller** |
 | **Idle Private RAM (Tray)** | **`3.4 MB`** | `57.4 MB` | **16.9× less RAM** |
 | **Idle Working Set (Tray)** | **`10.8 MB`** | `82.6 MB` | **7.6× less RAM** |
 | **OS Handles (Tray)** | **`159`** | `719` | **4.5× fewer** |
@@ -139,14 +170,18 @@ redshot/
 ├── native/               # Thin Win32 + Vulkan 1.4 + WinRT FFI layer (zero external DLLs)
 │   ├── native.blood      # Safe Blood wrappers over RedshotSys FFI
 │   └── c/
-│       ├── rs_vulkan.c   # Dynamic vulkan-1.dll Vulkan 1.3/1.4 swapchain presenter
-│       ├── rs_editor.c   # Lazy Vulkan Editor window (torn down completely on close to tray)
-│       ├── rs_capture.c  # PerMonitorV2 capture, frozen overlay, 8x loupe & popup menu
+│       ├── rs_vulkan.c   # Dynamic vulkan-1.dll Vulkan 1.3/1.4 MAILBOX presenter (Windows)
+│       ├── rs_editor.c   # Lazy Vulkan Editor with cached canvas & input coalescing
+│       ├── rs_capture.c  # Sub-4ms PerMonitorV2 capture, 8x loupe & popup menu
 │       ├── rs_ocr.c      # Offline Windows 11 Windows.Media.Ocr WinRT engine
 │       ├── rs_pin.c      # Borderless floating always-on-top pinned windows
 │       ├── rs_wic.c      # Native WIC PNG/JPG/BMP encoder & CF_DIB+PNG clipboard
-│       └── rs_os.c       # Pure-Win32 lazy tray daemon, global hotkeys & autostart
-├── app/                  # Application orchestration & event loop (`redshot_app`)
+│       ├── rs_os.c       # Pure-Win32 lazy tray daemon, hotkeys & PrintScreen claim
+│       └── linux/        # Native Linux backend (dlopen Vulkan 1.3 + X11 + Wayland grim/slurp)
+├── app/                  # Application orchestration & CLI (`--tray`, `--region`, `--ocr`)
+├── install.ps1           # 1-line Windows installer (zero UAC, SHA-256 verified)
+├── install.sh            # 1-line Linux x86_64 installer (SHA-256 verified)
+├── scoop/redshot.json    # Scoop manifest for Windows
 └── scripts/              # Multi-resolution icon generator & PE release build script
 ```
 
