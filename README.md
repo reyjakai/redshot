@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/PRINTSCREEN-3.96%20ms-22C55E?style=for-the-badge" alt="3.96 ms PrintScreen" />
   </a>
   <a href="https://github.com/reyjakai/redshot/releases/latest">
-    <img src="https://img.shields.io/badge/SIZE-957%20KiB-22C55E?style=for-the-badge" alt="957 KiB Standalone Binary" />
+    <img src="https://img.shields.io/badge/SIZE-1.15%20MiB-22C55E?style=for-the-badge" alt="1.15 MiB Standalone Binary" />
   </a>
   <img src="https://img.shields.io/badge/TRAY%20RAM-3.4%20MB-22C55E?style=for-the-badge" alt="3.4 MB Private RAM" />
   <img src="https://img.shields.io/badge/PLATFORM-WINDOWS%20%7C%20LINUX-3B82F6?style=for-the-badge" alt="Windows and Linux" />
@@ -23,7 +23,7 @@
 
 <p align="center">
   <strong>Greenshot rebuilt natively in <a href="https://github.com/anomalyco/blood">Blood v0.0.28</a> + Vulkan 1.4 — for Windows &amp; Linux.</strong><br/>
-  Zero Electron. Zero .NET. Zero D3D12. Zero external DLLs. Pure-Blood UI, TrueType fonts &amp; PNG/JPEG/BMP codecs in a single <strong>sub-1 MiB</strong> native binary.
+  Zero Electron. Zero .NET. Zero D3D12. Zero external DLLs. Pure-Blood UI, TrueType fonts, PNG/JPEG/BMP codecs &amp; SHA-256 self-updater in a single <strong>1.15 MiB</strong> native binary.
 </p>
 
 <p align="center">
@@ -47,9 +47,21 @@
 ### Windows (`x64`) — Recommended 1-Line Install
 Installs to `%LOCALAPPDATA%\Programs\Redshot` with **zero UAC admin prompt**, verifies `SHA256SUMS.txt` (avoiding browser SmartScreen Mark-of-the-Web warnings), disables Windows 11's Snipping Tool `PrintScreen` hijack, creates a Start Menu shortcut + Settings uninstaller, enables tray autostart, and launches immediately:
 
+**Inside PowerShell** *(do not prepend `powershell`)*:
 ```powershell
 irm https://raw.githubusercontent.com/reyjakai/redshot/main/install.ps1 | iex
 ```
+
+**From Command Prompt (`cmd.exe`) or Win+R:**
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/reyjakai/redshot/main/install.ps1 | iex"
+```
+
+### Updating Redshot (Built-In Self-Updater)
+Redshot `v0.4.1+` includes a pure-Blood, SHA-256-verified in-place self-updater (Windows & Linux):
+- **Tray menu:** Right-click the red tray icon → **Check for Updates**
+- **Editor UI:** Open **Settings → Check for Updates**
+- **CLI:** Run `redshot --update` (or `redshot --check-update`)
 
 Or install via **[Scoop](https://scoop.sh)**:
 ```powershell
@@ -96,10 +108,10 @@ Measured live on Windows 11 (`5120 × 1440` dual-monitor, `NVIDIA GeForce RTX 40
   <img src="assets/benchmarks.png" alt="Redshot vs Greenshot Live Benchmarks" width="100%" />
 </p>
 
-| Metric | **Redshot `v0.4.0` (Blood 0.0.28 + Vulkan)** | **Greenshot (`.NET`)** | Improvement |
+| Metric | **Redshot `v0.4.1` (Blood 0.0.28 + Vulkan)** | **Greenshot (`.NET`)** | Improvement |
 | :--- | :---: | :---: | :---: |
 | **`PrintScreen` → Crosshair** | **`3.96–5.35 ms`** *(sub-frame!)* | `~110–160 ms` | **~25–30× faster** |
-| **Install Size on Disk** | **`0.93 MiB`** (`957 KiB` Win, incl. pure-Blood UI/fonts/codecs) | `12.85 MiB` (100 files + `.NET`) | **13.8× smaller** |
+| **Install Size on Disk** | **`1.15 MiB`** (single `.exe`, incl. pure-Blood UI/fonts/codecs/updater) | `12.85 MiB` (100 files + `.NET`) | **11.2× smaller** |
 | **Idle Private RAM (Tray)** | **`3.4 MB`** | `57.4 MB` | **16.9× less RAM** |
 | **Idle Working Set (Tray)** | **`10.8 MB`** | `82.6 MB` | **7.6× less RAM** |
 | **OS Handles (Tray)** | **`159`** | `719` | **4.5× fewer** |

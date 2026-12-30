@@ -18,6 +18,7 @@ extern "C" {
 #define RS_CMD_QUIT                 7
 #define RS_CMD_SET_POST_ACTION      8
 #define RS_CMD_CAPTURE_OCR          9
+#define RS_CMD_CHECK_UPDATE         10
 
 // Post-capture popup destination results
 #define RS_DEST_CANCEL              0
@@ -88,6 +89,7 @@ void     rs_os_tray_notify(const uint8_t *title, size_t tlen, const uint8_t *bod
 int32_t  rs_os_prtscn_registered(void);
 int32_t  rs_os_claim_prtscn(void);
 int32_t  rs_os_pictures_dir(uint8_t *out_buf, size_t out_cap);
+int32_t  rs_os_self_exe(uint8_t *out_buf, size_t out_cap);
 void     rs_os_open_folder(const uint8_t *path, size_t len);
 void     rs_os_set_autostart(int32_t enabled);
 void     rs_os_play_shutter(void);

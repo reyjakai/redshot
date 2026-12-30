@@ -4,7 +4,7 @@ namespace redshot_app
 // Redshot v0.4.0 Entry Point — Pure-Blood UI + Lazy Tray Daemon + Vulkan 1.3
 // ============================================================================
 
-pub const APP_WINDOW_TITLE: str = "Redshot v0.4.0 — Pure Blood + Vulkan Editor"
+pub const APP_WINDOW_TITLE: str = "Redshot v0.4.1 — Pure Blood + Vulkan Editor"
 pub const SINGLE_INSTANCE_MUTEX: str = "Local\\RedshotSingleInstanceMutex"
 
 priv fn handle_tray_cmd(mut s: AppState, cmd: i32, arg: i32) needs {
@@ -44,6 +44,8 @@ priv fn handle_tray_cmd(mut s: AppState, cmd: i32, arg: i32) needs {
         s.config_dirty = true
         s.status_msg = "After capture: ${redshot_core.post_action_label(act)}"
         s.sync_editor()
+    } else if cmd == redshot_native.CMD_CHECK_UPDATE {
+        s.run_update_check(!redshot_native.win_is_open())
     } else if cmd == redshot_native.CMD_QUIT {
         s.quit_requested = true
     }
@@ -193,6 +195,9 @@ priv fn handle_editor_action(mut s: AppState, move act: redshot_core.EditorActio
                 "Disabled Win11 Snipping hijack — close other capture apps if PrintScreen is still busy"
             }
         },
+        .CheckUpdate => {
+            s.run_update_check(false)
+        },
         .SetPostAction(pa) => {
             let act_v: redshot_core.PostCaptureAction = if pa == 1 {
                 .OpenEditor
@@ -313,10 +318,13 @@ priv fn run_smoke_test(shot_path: str) -> u8 needs {
 pub fn main() -> u8 {
     provide { std.sys.Host, redshot_native.RedshotSys } {
         redshot_native.init_dpi()
+        redshot_native.cleanup_old_update_binary()
 
         let args: Vec<str> = std.os.args()
         let start_in_tray: bool = false
         let bench_overlay: bool = false
+        let do_update: bool = false
+        let do_check_update: bool = false
         let oneshot_mode: Option<redshot_core.CaptureMode> = .None
         let oneshot_ocr: bool = false
         let smoke_shot: Option<str> = .None
@@ -325,11 +333,15 @@ pub fn main() -> u8 {
             let a: str = args[i]
             if a == "--help" || a == "-h" {
                 std.sys.Stdio.eprintln("Redshot v${redshot_core.APP_VERSION} — Native Blood 0.0.28 + Vulkan Screenshot Editor")
-                std.sys.Stdio.eprintln("Usage: redshot [--tray | --region | --window | --full | --ocr | --version]")
+                std.sys.Stdio.eprintln("Usage: redshot [--tray | --region | --window | --full | --ocr | --update | --check-update | --version]")
                 return 0u8
             } else if a == "--version" || a == "-V" {
                 std.sys.Stdio.eprintln("redshot ${redshot_core.APP_VERSION}")
                 return 0u8
+            } else if a == "--update" {
+                do_update = true
+            } else if a == "--check-update" {
+                do_check_update = true
             } else if a == "--tray" {
                 start_in_tray = true
             } else if a == "--region" {
@@ -348,6 +360,36 @@ pub fn main() -> u8 {
                 i += 1u64
             }
             i += 1u64
+        }
+
+        if do_check_update {
+            if redshot_native.check_latest_release_tag() is .Some(tag) {
+                if redshot_core.is_newer_version(redshot_core.APP_VERSION, tag) {
+                    std.sys.Stdio.eprintln("Update available: v${redshot_core.APP_VERSION} -> ${tag} (run `redshot --update`)")
+                } else {
+                    std.sys.Stdio.eprintln("Redshot v${redshot_core.APP_VERSION} is up to date (latest: ${tag})")
+                }
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("Could not check GitHub Releases")
+            return 1u8
+        }
+
+        if do_update {
+            match redshot_native.perform_self_update(redshot_core.APP_VERSION, true) {
+                .UpToDate(tag) => {
+                    std.sys.Stdio.eprintln("Redshot v${redshot_core.APP_VERSION} is already up to date (${tag})")
+                    return 0u8
+                },
+                .Updated(tag) => {
+                    std.sys.Stdio.eprintln("Updated Redshot to ${tag} (SHA-256 verified)!")
+                    return 0u8
+                },
+                .Failed(err) => {
+                    std.sys.Stdio.eprintln("Update failed: ${err}")
+                    return 1u8
+                },
+            }
         }
 
         if bench_overlay {

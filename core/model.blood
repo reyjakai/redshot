@@ -4,7 +4,7 @@ namespace redshot_core
 // Redshot Core Domain Model, Editor Document, Undo/Redo & Config
 // ============================================================================
 
-pub const APP_VERSION: str = "0.4.0"
+pub const APP_VERSION: str = "0.4.1"
 pub const APP_NAME: str = "Redshot"
 
 @derive(Copy, Eq, std.Json)

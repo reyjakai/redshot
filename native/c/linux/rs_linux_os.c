@@ -268,6 +268,7 @@ void rs_os_tray_notify(const uint8_t *t, size_t tl, const uint8_t *b, size_t bl)
 int32_t rs_os_prtscn_registered(void) { return g_prtscn_ok ? 1 : 0; }
 int32_t rs_os_claim_prtscn(void)      { return g_prtscn_ok ? 1 : 0; }
 int32_t rs_os_pictures_dir(uint8_t *out_buf, size_t out_cap) { (void)out_buf; (void)out_cap; return 0; }
+int32_t rs_os_self_exe(uint8_t *out_buf, size_t out_cap) { (void)out_buf; (void)out_cap; return 0; }
 void rs_os_open_folder(const uint8_t *path, size_t len) { (void)path; (void)len; }
 void rs_os_set_autostart(int32_t enabled) { (void)enabled; }
 void rs_os_play_shutter(void) {}

@@ -281,11 +281,44 @@ test "pure blood editor ui renders hits buttons toggles settings and handles sho
     let commit = ui.handle_raw_event(0, WIN_EV_MOUSE_UP, ui.disp_x + 50, ui.disp_y + 60)
     assert(commit is .DragCommit { .. })
 
-    // Opening Settings modal exposes Auto-Copy toggle
+    // Opening Settings modal exposes Auto-Copy toggle and Check for Updates button
     ui.show_settings = true
     ui.render(vm)
     let mx: i32 = (1200 - 480) / 2
-    let my: i32 = (760 - 416) / 2
+    let my: i32 = (760 - 456) / 2
     let toggled = ui.handle_raw_event(0, WIN_EV_MOUSE_DOWN, mx + 40, my + 215)
     assert(toggled is .ToggleAutoCopy)
+    let upd_btn = ui.handle_raw_event(0, WIN_EV_MOUSE_DOWN, mx + 40, my + 415)
+    assert(upd_btn is .CheckUpdate)
+}
+
+test "pure blood self updater semver json and sha256 verification" {
+    assert(is_newer_version("0.4.0", "v0.4.1"))
+    assert(is_newer_version("0.4.1", "v0.5.0"))
+    assert(is_newer_version("0.4.1", "1.0.0"))
+    assert(!is_newer_version("0.4.1", "v0.4.1"))
+    assert(!is_newer_version("0.4.1", "v0.3.9"))
+
+    let rel_json: str = "{\"tag_name\":\"v0.4.2\",\"name\":\"Redshot v0.4.2\"}"
+    let tag_opt: Option<str> = parse_release_tag(std.bytes.of_str(rel_json).view_of())
+    assert(tag_opt is .Some(_))
+    if tag_opt is .Some(t) {
+        assert(t == "v0.4.2")
+    }
+
+    let payload: Vec<u8> = std.bytes.of_str("redshot-test-binary")
+    let digest_hex: str = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+    let sums: str = "${digest_hex}  redshot.exe\n0000000000000000000000000000000000000000000000000000000000000000  redshot-linux-x86_64\n"
+    let parsed_sha: Option<str> = parse_sha256_for_asset(sums, "redshot.exe")
+    assert(parsed_sha is .Some(_))
+    if parsed_sha is .Some(h) {
+        assert(verify_sha256(payload.view_of(), h))
+        assert(!verify_sha256(std.bytes.of_str("tampered").view_of(), h))
+    }
+
+    let mz: Vec<u8> = Vec.filled(64u64, 0u8)
+    mz[0u64] = 77u8
+    mz[1u64] = 90u8
+    assert(has_valid_exe_magic(mz.view_of(), true))
+    assert(!has_valid_exe_magic(mz.view_of(), false))
 }

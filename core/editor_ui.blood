@@ -56,6 +56,7 @@ priv const ACT_SET_POST_ACTION: i32 = 29
 priv const ACT_SET_FORMAT: i32 = 30
 priv const ACT_CLAIM_PRTSCN: i32 = 32
 priv const ACT_TOGGLE_AUTO_COPY: i32 = 33
+priv const ACT_CHECK_UPDATE: i32 = 34
 priv const ACT_TOGGLE_SETTINGS: i32 = -99
 priv const ACT_EDIT_TEXT: i32 = -98
 
@@ -90,6 +91,7 @@ pub enum EditorAction {
     ToggleAutostart
     ToggleAutoCopy
     ClaimPrtscn
+    CheckUpdate
     SetPostAction(i32)
     SetFormat(i32)
     TextChange(str)
@@ -867,7 +869,7 @@ pub fn EditorUi.render(mut ui: EditorUi, vm: EditorViewModel) {
     // 6. Settings Modal Overlay
     if ui.show_settings {
         let mw: i32 = 480
-        let mh: i32 = 416
+        let mh: i32 = 456
         let mx: i32 = (W - mw) / 2
         let my: i32 = (H - mh) / 2
         draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, mx, my, mw, mh, 12, 18u8, 18u8, 26u8, 245u8, 22u8, 58u8, 2)
@@ -908,6 +910,9 @@ pub fn EditorUi.render(mut ui: EditorUi, vm: EditorViewModel) {
         ui.draw_pill_btn(mx + 20, my + 360, 440, 34,
             if vm.prtscn_ok { "PrintScreen Key: Active (Owned by Redshot)" } else { "Claim PrintScreen Key (Disable Win11 Snipping)" },
             vm.prtscn_ok, !vm.prtscn_ok, ACT_CLAIM_PRTSCN, 0)
+        ui.draw_pill_btn(mx + 20, my + 402, 440, 34,
+            "Check for Updates (Current: v${APP_VERSION})",
+            false, false, ACT_CHECK_UPDATE, 0)
     }
 
     // 7. Bottom Status Bar (y: H-28..H)
@@ -981,6 +986,7 @@ priv fn action_from_btn(act: i32, arg0: i32) -> EditorAction {
     else if act == ACT_SET_POST_ACTION { .SetPostAction(arg0) }
     else if act == ACT_SET_FORMAT { .SetFormat(arg0) }
     else if act == ACT_CLAIM_PRTSCN { .ClaimPrtscn }
+    else if act == ACT_CHECK_UPDATE { .CheckUpdate }
     else { .None }
 }
 

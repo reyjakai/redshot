@@ -18,6 +18,7 @@ pub const CMD_OPEN_FOLDER: i32 = 6
 pub const CMD_QUIT: i32 = 7
 pub const CMD_SET_POST_ACTION: i32 = 8
 pub const CMD_CAPTURE_OCR: i32 = 9
+pub const CMD_CHECK_UPDATE: i32 = 10
 
 pub const DEST_CANCEL: i32 = 0
 pub const DEST_EDITOR: i32 = 1
@@ -60,6 +61,7 @@ pub shareable extern service RedshotSys {
     fn os_prtscn_registered() -> i32 = "rs_os_prtscn_registered"
     fn os_claim_prtscn() -> i32 = "rs_os_claim_prtscn"
     fn os_pictures_dir(mut out_buf: [u8]) -> i32 = "rs_os_pictures_dir"
+    fn os_self_exe(mut out_buf: [u8]) -> i32 = "rs_os_self_exe"
     fn os_open_folder(path: [u8]) = "rs_os_open_folder"
     fn os_set_autostart(enabled: i32) = "rs_os_set_autostart"
     fn os_play_shutter() = "rs_os_play_shutter"
@@ -532,4 +534,152 @@ pub fn win_wait_event() -> (i32, i32, i32) needs { RedshotSys } {
     let a: Vec<i32> = Vec.filled(4u64, 0i32)
     let ev: i32 = RedshotSys.win_wait_event(mut a.items.slice_mut(0u64, 4u64))
     (ev, a[0u64], a[1u64])
+}
+
+// ============================================================================
+// Pure-Blood Self-Updater (GitHub Releases + SHA-256 + Atomic Self-Replace)
+// ============================================================================
+
+pub enum UpdateOutcome {
+    UpToDate(str)
+    Updated(str)
+    Failed(str)
+}
+
+pub fn self_exe_path() -> Option<str> needs { RedshotSys, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
+        let n: i32 = RedshotSys.os_self_exe(mut buf.items.slice_mut(0u64, 1024u64))
+        let s: str = decode_utf8_prefix(buf.view_of(), n)
+        return if s.is_empty() { .None } else { .Some(s) }
+    }
+    try {
+        let p: str = std.sys.Fs.read_link("/proc/self/exe")?
+        if p.is_empty() { .None } else { .Some(p) }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Removes leftover `<exe>.old` binary from a previous Windows in-place self-update.
+pub fn cleanup_old_update_binary() needs { RedshotSys, std.sys.Fs } {
+    let .Some(exe) = self_exe_path() else { return }
+    let old_path: str = "${exe}.old"
+    let _: bool = try {
+        if std.sys.Fs.exists(old_path)? {
+            std.sys.Fs.remove(old_path)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn curl_get_bytes(url: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let prog: str = if std.os.target() is .Windows { "curl.exe" } else { "curl" }
+    let args: Vec<str> = ["-fsSL", "--max-time", "30", "-H", "User-Agent: Redshot-Updater", url.clone()]
+    run_cmd_stdout(prog, args.view_of())
+}
+
+pub fn check_latest_release_tag() -> Option<str> needs { std.sys.Process } {
+    let api_url: str = "https://api.github.com/repos/${redshot_core.UPDATE_REPO}/releases/latest"
+    let .Some(json_bytes) = curl_get_bytes(api_url) else { return .None }
+    redshot_core.parse_release_tag(json_bytes.view_of())
+}
+
+pub fn perform_self_update(current_ver: str, relaunch_tray: bool) -> UpdateOutcome needs {
+    RedshotSys,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let .Some(tag) = check_latest_release_tag() else {
+        return .Failed("Could not reach GitHub Releases")
+    }
+    if !redshot_core.is_newer_version(current_ver, tag) {
+        return .UpToDate(tag)
+    }
+
+    let is_win: bool = std.os.target() is .Windows
+    let asset: str = if is_win { "redshot.exe" } else { "redshot-linux-x86_64" }
+    let base: str = "https://github.com/${redshot_core.UPDATE_REPO}/releases/download/${tag}"
+
+    let .Some(bin_bytes) = curl_get_bytes("${base}/${asset}") else {
+        return .Failed("Failed downloading ${asset} (${tag})")
+    }
+    if !redshot_core.has_valid_exe_magic(bin_bytes.view_of(), is_win) {
+        return .Failed("Downloaded ${asset} failed executable validation")
+    }
+
+    // Verify SHA-256 against SHA256SUMS.txt (fail-closed)
+    let .Some(sums_bytes) = curl_get_bytes("${base}/SHA256SUMS.txt") else {
+        return .Failed("Could not download SHA256SUMS.txt for ${tag}")
+    }
+    let sums_text: str = std.text.from_utf8_lossy(sums_bytes.view_of())
+    let .Some(expected_sha) = redshot_core.parse_sha256_for_asset(sums_text, asset) else {
+        return .Failed("SHA-256 entry for ${asset} missing in SHA256SUMS.txt")
+    }
+    if !redshot_core.verify_sha256(bin_bytes.view_of(), expected_sha) {
+        return .Failed("SHA-256 checksum mismatch for ${asset} (${tag})")
+    }
+
+    let .Some(exe) = self_exe_path() else {
+        return .Failed("Could not determine current executable path")
+    }
+
+    if is_win {
+        let old_path: str = "${exe}.old"
+        let _: bool = try { std.sys.Fs.remove(old_path)?; true } catch { std.sys.IoError { .. } => false }
+        let moved: bool = try {
+            std.sys.Fs.rename(exe, old_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !moved {
+            return .Failed("Could not stage running binary for replacement")
+        }
+        let wrote: bool = try {
+            std.sys.Fs.write(exe, bin_bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            // Roll back on write failure
+            let _: bool = try { std.sys.Fs.rename(old_path, exe)?; true } catch { std.sys.IoError { .. } => false }
+            return .Failed("Failed writing updated binary to ${exe}")
+        }
+    } else {
+        let wrote: bool = try {
+            std.sys.Fs.write(exe, bin_bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            return .Failed("Failed writing updated binary to ${exe}")
+        }
+    }
+
+    // Release single-instance lock before launching the updated binary
+    single_instance_release()
+
+    let relaunch: std.sys.Command = std.sys.command(exe)
+    if relaunch_tray {
+        relaunch.args.push("--tray")
+    }
+    let _: bool = try {
+        let child: std.sys.IoChild = std.sys.spawn_io(relaunch, std.sys.SpawnOptions.piped())?
+        let det: std.Result<u32, std.sys.IoDetachError> = child.detach()
+        match move det {
+            .Ok(_) => true,
+            .Err(std.sys.IoDetachError { child: ch, error: _ }) => {
+                std.sys.IoChild.abort(move ch)
+                false
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    .Updated(tag)
 }

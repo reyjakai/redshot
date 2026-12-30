@@ -30,6 +30,7 @@
 #define IDM_OPEN_EDITOR         2006
 #define IDM_OPEN_FOLDER         2007
 #define IDM_CLAIM_PRTSCN        2008
+#define IDM_CHECK_UPDATE        2009
 #define IDM_MODE_ASK            2010
 #define IDM_MODE_EDITOR         2011
 #define IDM_MODE_CLIPBOARD      2012
@@ -257,6 +258,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (!rs_os_prtscn_registered()) {
                 AppendMenuW(menu, MF_STRING, IDM_CLAIM_PRTSCN, L"Claim PrintScreen Key (Disable Win11 Snipping)");
             }
+            AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATE, L"Check for Updates");
 
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, IDM_QUIT, L"Exit Redshot");
@@ -278,6 +280,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             case IDM_OPEN_EDITOR:    push_cmd(RS_CMD_OPEN_EDITOR, 0); break;
             case IDM_OPEN_FOLDER:    push_cmd(RS_CMD_OPEN_FOLDER, 0); break;
             case IDM_CLAIM_PRTSCN:   rs_os_claim_prtscn(); break;
+            case IDM_CHECK_UPDATE:   push_cmd(RS_CMD_CHECK_UPDATE, 0); break;
             case IDM_MODE_ASK:       push_cmd(RS_CMD_SET_POST_ACTION, 0); break;
             case IDM_MODE_EDITOR:    push_cmd(RS_CMD_SET_POST_ACTION, 1); break;
             case IDM_MODE_CLIPBOARD: push_cmd(RS_CMD_SET_POST_ACTION, 2); break;
@@ -348,7 +351,7 @@ static DWORD WINAPI pump_thread_proc(LPVOID arg) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_RS_TRAY;
         nid.hIcon = rs_os_get_app_icon(0);
-        wcsncpy(nid.szTip, L"Redshot v0.4.0 — PrintScreen / Ctrl+Alt+S", 127);
+        wcsncpy(nid.szTip, L"Redshot v0.4.1 — PrintScreen / Ctrl+Alt+S", 127);
         if (Shell_NotifyIconW(NIM_ADD, &nid)) {
             g_tray_added = 1;
         }
@@ -454,6 +457,15 @@ int32_t rs_os_pictures_dir(uint8_t *out_buf, size_t out_cap) {
     int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, (char *)out_buf, (int)out_cap, NULL, NULL);
     CoTaskMemFree(p);
     return (n > 1) ? (n - 1) : 0;
+}
+
+int32_t rs_os_self_exe(uint8_t *out_buf, size_t out_cap) {
+    if (out_buf == NULL || out_cap == 0) return 0;
+    wchar_t exe[MAX_PATH * 2];
+    DWORD len = GetModuleFileNameW(NULL, exe, MAX_PATH * 2);
+    if (len == 0 || len >= MAX_PATH * 2) return 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, exe, (int)len, (char *)out_buf, (int)out_cap, NULL, NULL);
+    return (n > 0) ? n : 0;
 }
 
 static HGLOBAL alloc_hglobal_copy(const uint8_t *src, size_t len) {
