@@ -90,6 +90,7 @@ int32_t  rs_os_prtscn_registered(void);
 int32_t  rs_os_claim_prtscn(void);
 int32_t  rs_os_pictures_dir(uint8_t *out_buf, size_t out_cap);
 int32_t  rs_os_self_exe(uint8_t *out_buf, size_t out_cap);
+int32_t  rs_os_confirm_dialog(const uint8_t *title, size_t tlen, const uint8_t *body, size_t blen);
 void     rs_os_open_folder(const uint8_t *path, size_t len);
 void     rs_os_set_autostart(int32_t enabled);
 void     rs_os_play_shutter(void);

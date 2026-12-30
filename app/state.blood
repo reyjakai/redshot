@@ -318,10 +318,13 @@ pub fn AppState.run_update_check(mut s: AppState, relaunch_tray: bool) needs {
 } {
     s.status_msg = "Checking GitHub for Redshot updates..."
     s.sync_editor()
-    match redshot_native.perform_self_update(redshot_core.APP_VERSION, relaunch_tray) {
+    match redshot_native.check_and_prompt_update(redshot_core.APP_VERSION, relaunch_tray) {
         .UpToDate(tag) => {
             s.status_msg = "Redshot v${redshot_core.APP_VERSION} is up to date (latest: ${tag})"
             redshot_native.tray_notify("Redshot Up to Date", "You are running the latest version (v${redshot_core.APP_VERSION})")
+        },
+        .Declined(tag) => {
+            s.status_msg = "Update ${tag} available (skipped — staying on v${redshot_core.APP_VERSION})"
         },
         .Updated(tag) => {
             s.status_msg = "Updated to ${tag} — restarting..."

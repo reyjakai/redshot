@@ -2,7 +2,7 @@
 param(
     [string]$OutExe = "redshot.exe",
     [string]$IconPath = "assets\redshot.ico",
-    [string]$Version = "0.4.2"
+    [string]$Version = "0.4.3"
 )
 
 $ErrorActionPreference = "Stop"

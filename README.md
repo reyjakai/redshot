@@ -58,10 +58,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 ```
 
 ### Updating Redshot (Built-In Self-Updater)
-Redshot `v0.4.1+` includes a pure-Blood, SHA-256-verified in-place self-updater (Windows & Linux):
+Redshot `v0.4.3+` includes a pure-Blood, SHA-256-verified in-place updater (Windows & Linux) that checks GitHub Releases, **asks for confirmation before installing**, verifies the checksum, and restarts cleanly:
 - **Tray menu:** Right-click the red tray icon → **Check for Updates**
 - **Editor UI:** Open **Settings → Check for Updates**
-- **CLI:** Run `redshot --update` (or `redshot --check-update`)
+- **CLI:** Run `redshot --update` (prompts to confirm; pass `--yes` to skip prompt) or `redshot --check-update`
 
 Or install via **[Scoop](https://scoop.sh)**:
 ```powershell
@@ -108,7 +108,7 @@ Measured live on Windows 11 (`5120 × 1440` dual-monitor, `NVIDIA GeForce RTX 40
   <img src="assets/benchmarks.png" alt="Redshot vs Greenshot Live Benchmarks" width="100%" />
 </p>
 
-| Metric | **Redshot `v0.4.2` (Blood 0.0.28 + Vulkan)** | **Greenshot (`.NET`)** | Improvement |
+| Metric | **Redshot `v0.4.3` (Blood 0.0.28 + Vulkan)** | **Greenshot (`.NET`)** | Improvement |
 | :--- | :---: | :---: | :---: |
 | **`PrintScreen` → Crosshair** | **`3.96–5.35 ms`** *(sub-frame!)* | `~110–160 ms` | **~25–30× faster** |
 | **Install Size on Disk** | **`1.15 MiB`** (single `.exe`, incl. pure-Blood UI/fonts/codecs/updater) | `12.85 MiB` (100 files + `.NET`) | **11.2× smaller** |

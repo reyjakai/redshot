@@ -62,6 +62,7 @@ pub shareable extern service RedshotSys {
     fn os_claim_prtscn() -> i32 = "rs_os_claim_prtscn"
     fn os_pictures_dir(mut out_buf: [u8]) -> i32 = "rs_os_pictures_dir"
     fn os_self_exe(mut out_buf: [u8]) -> i32 = "rs_os_self_exe"
+    fn os_confirm_dialog(title: [u8], body: [u8]) -> i32 = "rs_os_confirm_dialog"
     fn os_open_folder(path: [u8]) = "rs_os_open_folder"
     fn os_set_autostart(enabled: i32) = "rs_os_set_autostart"
     fn os_play_shutter() = "rs_os_play_shutter"
@@ -542,8 +543,24 @@ pub fn win_wait_event() -> (i32, i32, i32) needs { RedshotSys } {
 
 pub enum UpdateOutcome {
     UpToDate(str)
+    Declined(str)
     Updated(str)
     Failed(str)
+}
+
+/// Shows a native Yes/No confirmation prompt (Win32 MessageBoxW on Windows; zenity/kdialog on Linux).
+pub fn confirm_dialog(title: str, body: str) -> bool needs { RedshotSys, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let tb: Vec<u8> = std.bytes.of_str(title)
+        let bb: Vec<u8> = std.bytes.of_str(body)
+        return RedshotSys.os_confirm_dialog(tb.view_of(), bb.view_of()) != 0
+    }
+    let z_args: Vec<str> = ["--question", "--title", title.clone(), "--text", body.clone()]
+    if run_cmd_stdout("zenity", z_args.view_of()) is .Some(_) {
+        return true
+    }
+    let k_args: Vec<str> = ["--title", title.clone(), "--yesno", body.clone()]
+    run_cmd_stdout("kdialog", k_args.view_of()) is .Some(_)
 }
 
 pub fn self_exe_path() -> Option<str> needs { RedshotSys, std.sys.Fs } {
@@ -587,18 +604,12 @@ pub fn check_latest_release_tag() -> Option<str> needs { std.sys.Process } {
     redshot_core.parse_release_tag(json_bytes.view_of())
 }
 
-pub fn perform_self_update(current_ver: str, relaunch_tray: bool) -> UpdateOutcome needs {
+/// Downloads, SHA-256 verifies, atomically swaps, and relaunches the given release tag.
+pub fn install_release_update(tag: str, relaunch_tray: bool) -> UpdateOutcome needs {
     RedshotSys,
     std.sys.Fs,
     std.sys.Process,
 } {
-    let .Some(tag) = check_latest_release_tag() else {
-        return .Failed("Could not reach GitHub Releases")
-    }
-    if !redshot_core.is_newer_version(current_ver, tag) {
-        return .UpToDate(tag)
-    }
-
     let is_win: bool = std.os.target() is .Windows
     let asset: str = if is_win { "redshot.exe" } else { "redshot-linux-x86_64" }
     let base: str = "https://github.com/${redshot_core.UPDATE_REPO}/releases/download/${tag}"
@@ -645,7 +656,6 @@ pub fn perform_self_update(current_ver: str, relaunch_tray: bool) -> UpdateOutco
             std.sys.IoError { .. } => false,
         }
         if !wrote {
-            // Roll back on write failure
             let _: bool = try { std.sys.Fs.rename(old_path, exe)?; true } catch { std.sys.IoError { .. } => false }
             return .Failed("Failed writing updated binary to ${exe}")
         }
@@ -681,5 +691,24 @@ pub fn perform_self_update(current_ver: str, relaunch_tray: bool) -> UpdateOutco
     } catch {
         std.sys.IoError { .. } => false,
     }
-    .Updated(tag)
+    .Updated(tag.clone())
+}
+
+/// Checks for updates, prompts the user for Yes/No confirmation, and only installs if confirmed.
+pub fn check_and_prompt_update(current_ver: str, relaunch_tray: bool) -> UpdateOutcome needs {
+    RedshotSys,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    let .Some(tag) = check_latest_release_tag() else {
+        return .Failed("Could not reach GitHub Releases")
+    }
+    if !redshot_core.is_newer_version(current_ver, tag) {
+        return .UpToDate(tag)
+    }
+    let body: str = "A new version of Redshot is available.\n\nCurrent: v${current_ver}\nLatest:  ${tag}\n\nDownload, verify SHA-256, and update now?"
+    if !confirm_dialog("Redshot Update Available", body) {
+        return .Declined(tag)
+    }
+    install_release_update(tag, relaunch_tray)
 }

@@ -351,7 +351,7 @@ static DWORD WINAPI pump_thread_proc(LPVOID arg) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_RS_TRAY;
         nid.hIcon = rs_os_get_app_icon(0);
-        wcsncpy(nid.szTip, L"Redshot v0.4.2 — PrintScreen / Ctrl+Alt+S", 127);
+        wcsncpy(nid.szTip, L"Redshot v0.4.3 — PrintScreen / Ctrl+Alt+S", 127);
         if (Shell_NotifyIconW(NIM_ADD, &nid)) {
             g_tray_added = 1;
         }
@@ -466,6 +466,16 @@ int32_t rs_os_self_exe(uint8_t *out_buf, size_t out_cap) {
     if (len == 0 || len >= MAX_PATH * 2) return 0;
     int n = WideCharToMultiByte(CP_UTF8, 0, exe, (int)len, (char *)out_buf, (int)out_cap, NULL, NULL);
     return (n > 0) ? n : 0;
+}
+
+int32_t rs_os_confirm_dialog(const uint8_t *title, size_t tlen, const uint8_t *body, size_t blen) {
+    wchar_t *wt = utf8_to_wide_alloc(title, tlen);
+    wchar_t *wb = utf8_to_wide_alloc(body, blen);
+    int res = MessageBoxW(NULL, wb ? wb : L"", wt ? wt : L"Redshot",
+                          MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+    free(wt);
+    free(wb);
+    return (res == IDYES) ? 1 : 0;
 }
 
 static HGLOBAL alloc_hglobal_copy(const uint8_t *src, size_t len) {
