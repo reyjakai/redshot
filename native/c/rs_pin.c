@@ -35,7 +35,32 @@ static LRESULT CALLBACK pin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         if ((wp == 'C' || wp == 'c') && (GetKeyState(VK_CONTROL) & 0x8000) && pd != NULL) {
-            rs_clipboard_set_rgba(pd->w, pd->h, pd->rgba, (size_t)pd->w * (size_t)pd->h * 4);
+            size_t px_bytes = (size_t)pd->w * (size_t)pd->h * 4;
+            size_t dib_sz = sizeof(BITMAPINFOHEADER) + px_bytes;
+            uint8_t *dib = (uint8_t *)calloc(1, dib_sz);
+            if (dib != NULL) {
+                BITMAPINFOHEADER *bih = (BITMAPINFOHEADER *)dib;
+                bih->biSize = sizeof(BITMAPINFOHEADER);
+                bih->biWidth = (LONG)pd->w;
+                bih->biHeight = (LONG)pd->h;
+                bih->biPlanes = 1;
+                bih->biBitCount = 32;
+                bih->biCompression = BI_RGB;
+                bih->biSizeImage = (DWORD)px_bytes;
+                uint8_t *dst = dib + sizeof(BITMAPINFOHEADER);
+                for (uint32_t y = 0; y < pd->h; y++) {
+                    const uint8_t *s = pd->rgba + (size_t)(pd->h - 1 - y) * (size_t)pd->w * 4;
+                    uint8_t *d = dst + (size_t)y * (size_t)pd->w * 4;
+                    for (uint32_t x = 0; x < pd->w; x++) {
+                        d[x * 4 + 0] = s[x * 4 + 2];
+                        d[x * 4 + 1] = s[x * 4 + 1];
+                        d[x * 4 + 2] = s[x * 4 + 0];
+                        d[x * 4 + 3] = 255;
+                    }
+                }
+                rs_clipboard_set_dib_and_png(dib, dib_sz, NULL, 0);
+                free(dib);
+            }
             rs_os_tray_notify((const uint8_t *)"Redshot Pin", 11,
                               (const uint8_t *)"Copied pinned image to clipboard", 32);
             return 0;

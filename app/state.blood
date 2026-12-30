@@ -1,13 +1,16 @@
 namespace redshot_app
 
 // ============================================================================
-// Redshot v0.2.0 State, Config, Capture Dispatch, Local OCR, Pin & Beautify
+// Redshot v0.4.0 State, Config, Auto-Copy Clipboard, Capture & Pure-Blood UI
 // ============================================================================
 
 pub struct AppState {
     pub config: redshot_core.AppConfig
     pub config_dirty: bool
     pub doc: redshot_core.EditorDoc
+    pub editor_ui: redshot_core.EditorUi
+    pub gpu_name: str
+    pub is_smoke: bool
 
     pub tool_id: i32
     pub color: redshot_core.Rgba
@@ -25,17 +28,17 @@ pub struct AppState {
     pub quit_requested: bool
 }
 
-priv fn config_dir() -> str needs { redshot_native.RedshotSys } {
+priv fn config_dir() -> str needs { std.sys.Env } {
     let base: str = redshot_native.local_appdata()
     if base.is_empty() { "" } else { redshot_core.join_path(base, "Redshot") }
 }
 
-priv fn config_path() -> str needs { redshot_native.RedshotSys } {
+priv fn config_path() -> str needs { std.sys.Env } {
     let dir: str = config_dir()
     if dir.is_empty() { "redshot-config.json" } else { redshot_core.join_path(dir, "config.json") }
 }
 
-pub fn load_config() -> redshot_core.AppConfig needs { redshot_native.RedshotSys, std.sys.Fs } {
+pub fn load_config() -> redshot_core.AppConfig needs { redshot_native.RedshotSys, std.sys.Env, std.sys.Fs } {
     let pics: str = redshot_native.pictures_dir()
     let def: redshot_core.AppConfig = redshot_core.AppConfig.default_for(pics)
     let raw_opt: Option<str> = try {
@@ -52,7 +55,7 @@ pub fn load_config() -> redshot_core.AppConfig needs { redshot_native.RedshotSys
     }
 }
 
-pub fn save_config(cfg: redshot_core.AppConfig) needs { redshot_native.RedshotSys, std.sys.Fs } {
+pub fn save_config(cfg: redshot_core.AppConfig) needs { std.sys.Env, std.sys.Fs } {
     let dir: str = config_dir()
     if !dir.is_empty() {
         let _: bool = try {
@@ -113,27 +116,14 @@ pub fn post_action_to_i32(s: str) -> i32 {
     else { 0 }
 }
 
-pub fn fmt_id_from_str(ext: str) -> i32 {
-    if ext == "jpg" || ext == "jpeg" { redshot_native.FMT_JPG }
-    else if ext == "bmp" { redshot_native.FMT_BMP }
-    else { redshot_native.FMT_PNG }
-}
-
-priv fn fmt_id_from_path(path: str) -> i32 {
-    if path.ends_with(".jpg") || path.ends_with(".JPG") || path.ends_with(".jpeg") || path.ends_with(".JPEG") {
-        redshot_native.FMT_JPG
-    } else if path.ends_with(".bmp") || path.ends_with(".BMP") {
-        redshot_native.FMT_BMP
-    } else {
-        redshot_native.FMT_PNG
-    }
-}
-
 pub fn AppState.new(cfg: redshot_core.AppConfig) -> AppState {
     AppState {
         config: cfg.duplicate(),
         config_dirty: false,
         doc: redshot_core.EditorDoc.empty(),
+        editor_ui: redshot_core.EditorUi.new(redshot_core.UiFonts.empty(), 1220, 780),
+        gpu_name: "Vulkan",
+        is_smoke: false,
         tool_id: 0,
         color: redshot_core.rgb(255u8, 24u8, 64u8),
         stroke_width: 4u32,
@@ -144,7 +134,7 @@ pub fn AppState.new(cfg: redshot_core.AppConfig) -> AppState {
         rendered_h: 0u32,
         zoom_fit: true,
         zoom_pct: 100,
-        status_msg: "Ready — PrintScreen (Region) · Ctrl+Shift+O (Local OCR)",
+        status_msg: "Ready — PrintScreen (Region) · Auto-Copy ON · Ctrl+Shift+O (Local OCR)",
         quit_requested: false,
     }
 }
@@ -159,8 +149,8 @@ pub fn AppState.recomposite(mut s: AppState) needs { redshot_native.RedshotSys }
         s.rendered_w = s.doc.base_w
         s.rendered_h = s.doc.base_h
     }
-    if redshot_native.editor_is_open() {
-        redshot_native.editor_set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
+    if redshot_native.win_is_open() {
+        s.editor_ui.set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     }
 }
 
@@ -174,51 +164,76 @@ pub fn AppState.composite_last_annotation(mut s: AppState) needs { redshot_nativ
     let ann: redshot_core.Annotation = s.doc.annotations[n_anns - 1u64].duplicate()
     let total: u64 = s.rendered_rgba.len()
     redshot_core.rasterize_annotation(mut s.rendered_rgba.items.slice_mut(0u64, total), s.rendered_w, s.rendered_h, ann)
-    if redshot_native.editor_is_open() {
-        redshot_native.editor_set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
+    if redshot_native.win_is_open() {
+        s.editor_ui.set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     }
 }
 
-pub fn AppState.sync_editor(s: AppState, is_smoke: bool) needs { redshot_native.RedshotSys } {
-    if !redshot_native.editor_is_open() {
+priv fn AppState.build_view_model(s: AppState) -> redshot_core.EditorViewModel needs { redshot_native.RedshotSys } {
+    redshot_core.EditorViewModel {
+        tool_id: s.tool_id,
+        color_rgba: rgba_to_u32(s.color),
+        stroke_w: s.stroke_width.to_i32(),
+        censor_str: s.censor_strength.to_i32(),
+        can_undo: s.doc.can_undo(),
+        can_redo: s.doc.can_redo(),
+        has_anns: !s.doc.annotations.is_empty(),
+        zoom_fit: s.zoom_fit,
+        zoom_pct: s.zoom_pct,
+        post_act: post_action_to_i32(s.config.post_action),
+        fmt_id: redshot_core.image_format_id(redshot_core.image_format_from_str(s.config.default_format)),
+        inc_cur: s.config.include_cursor,
+        play_snd: s.config.play_sound,
+        autostart: s.config.start_with_windows,
+        auto_copy: s.config.auto_copy_clipboard,
+        prtscn_ok: if s.is_smoke { true } else { redshot_native.prtscn_registered() },
+        status_txt: s.status_msg.clone(),
+        text_draft: s.text_draft.clone(),
+        gpu_name: s.gpu_name.clone(),
+    }
+}
+
+pub fn AppState.sync_editor(mut s: AppState) needs { redshot_native.RedshotSys } {
+    if !redshot_native.win_is_open() {
         return
     }
-    redshot_native.editor_sync_ui(
-        s.tool_id,
-        rgba_to_u32(s.color),
-        s.stroke_width.to_i32(),
-        s.censor_strength.to_i32(),
-        s.doc.can_undo(),
-        s.doc.can_redo(),
-        !s.doc.annotations.is_empty(),
-        s.zoom_fit,
-        s.zoom_pct,
-        post_action_to_i32(s.config.post_action),
-        fmt_id_from_str(s.config.default_format),
-        s.config.include_cursor,
-        s.config.play_sound,
-        s.config.start_with_windows,
-        if is_smoke { true } else { redshot_native.prtscn_registered() },
-        s.status_msg,
-        s.text_draft,
+    let vm: redshot_core.EditorViewModel = s.build_view_model()
+    s.editor_ui.render(vm)
+    let _ = redshot_native.win_present_bgra(
+        s.editor_ui.win_w.to_u32(),
+        s.editor_ui.win_h.to_u32(),
+        s.editor_ui.fb_bgra.view_of(),
     )
 }
 
-pub fn AppState.open_editor_window(mut s: AppState, hidden_smoke: bool) needs { redshot_native.RedshotSys } {
+pub fn AppState.open_editor_window(mut s: AppState, hidden_smoke: bool) needs { redshot_native.RedshotSys, std.sys.Fs } {
     let x: i32 = if s.config.window_has_placement { s.config.window_x } else { 0 }
     let y: i32 = if s.config.window_has_placement { s.config.window_y } else { 0 }
     let w: i32 = if s.config.window_has_placement { s.config.window_w } else { 1220 }
     let h: i32 = if s.config.window_has_placement { s.config.window_h } else { 780 }
-    let _ = redshot_native.editor_open(x, y, w, h, s.config.window_maximized, hidden_smoke)
+    s.is_smoke = hidden_smoke
+    let _ = redshot_native.win_open(redshot_native.WindowOpenOptions {
+        x: x,
+        y: y,
+        w: w,
+        h: h,
+        maximized: s.config.window_maximized,
+        hidden_smoke: hidden_smoke,
+        title: APP_WINDOW_TITLE,
+    })
+    let (cw, ch): (i32, i32) = redshot_native.win_get_size() ?? (w, h)
+    s.gpu_name = redshot_native.win_gpu_name()
+    // Lazily load system TrueType UI fonts ONLY while editor window is open!
+    s.editor_ui = redshot_core.EditorUi.new(redshot_core.UiFonts.load_system(), cw, ch)
     if s.rendered_w > 0u32 && s.rendered_h > 0u32 && !s.rendered_rgba.is_empty() {
-        redshot_native.editor_set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
+        s.editor_ui.set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     }
-    s.sync_editor(hidden_smoke)
+    s.sync_editor()
 }
 
-pub fn AppState.close_editor_to_tray(mut s: AppState) needs { redshot_native.RedshotSys, std.sys.Fs } {
-    if redshot_native.editor_is_open() {
-        if redshot_native.editor_get_placement() is .Some((x, y, w, h, maxd)) {
+pub fn AppState.close_editor_to_tray(mut s: AppState) needs { redshot_native.RedshotSys, std.sys.Env, std.sys.Fs } {
+    if redshot_native.win_is_open() {
+        if redshot_native.win_get_placement() is .Some((x, y, w, h, maxd)) {
             s.config.window_has_placement = true
             s.config.window_x = x
             s.config.window_y = y
@@ -227,7 +242,9 @@ pub fn AppState.close_editor_to_tray(mut s: AppState) needs { redshot_native.Red
             s.config.window_maximized = maxd
             s.config_dirty = true
         }
-        redshot_native.editor_close()
+        redshot_native.win_close()
+        // Release UI fonts, framebuffer & scaled canvas cache so idle tray RAM stays ~3-5 MB!
+        s.editor_ui = redshot_core.EditorUi.new(redshot_core.UiFonts.empty(), 64, 64)
     }
     if s.config_dirty {
         save_config(s.config)
@@ -235,7 +252,7 @@ pub fn AppState.close_editor_to_tray(mut s: AppState) needs { redshot_native.Red
     }
 }
 
-pub fn AppState.export_copy_clipboard(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys } {
+pub fn AppState.export_copy_clipboard(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys, std.sys.Env, std.sys.Process } {
     if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
         return false
     }
@@ -251,7 +268,15 @@ pub fn AppState.export_copy_clipboard(mut s: AppState, notify: bool) -> bool nee
     ok
 }
 
-pub fn AppState.export_ocr_clipboard(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys } {
+/// Automatically copies the current composited image to clipboard when `auto_copy_clipboard` is enabled.
+pub fn AppState.maybe_auto_copy(mut s: AppState) -> bool needs { redshot_native.RedshotSys, std.sys.Env, std.sys.Process } {
+    if !s.config.auto_copy_clipboard || s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
+        return false
+    }
+    redshot_native.copy_image_to_clipboard(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
+}
+
+pub fn AppState.export_ocr_clipboard(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
         return false
     }
@@ -272,7 +297,7 @@ pub fn AppState.export_ocr_clipboard(mut s: AppState, notify: bool) -> bool need
     true
 }
 
-pub fn AppState.export_pin(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys } {
+pub fn AppState.export_pin(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys, std.sys.Process } {
     if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
         return false
     }
@@ -286,15 +311,14 @@ pub fn AppState.export_pin(mut s: AppState, notify: bool) -> bool needs { redsho
     ok
 }
 
-pub fn AppState.export_quick_save(mut s: AppState, notify: bool) -> Option<str> needs { redshot_native.RedshotSys } {
+pub fn AppState.export_quick_save(mut s: AppState, notify: bool) -> Option<str> needs { redshot_native.RedshotSys, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
         return .None
     }
-    let now: u64 = redshot_native.local_unix_secs()
-    let fname: str = redshot_core.format_capture_filename(now, s.doc.source_title, s.config.default_format)
+    let fname: str = redshot_core.format_capture_filename_now(s.doc.source_title, s.config.default_format)
     let dir: str = s.config.save_dir
     let full_path: str = if dir.is_empty() { fname.clone() } else { redshot_core.join_path(dir, fname) }
-    let fmt: i32 = fmt_id_from_str(s.config.default_format)
+    let fmt: redshot_core.ImageFormat = redshot_core.image_format_from_str(s.config.default_format)
     let ok: bool = redshot_native.save_image(full_path, fmt, s.config.jpeg_quality, s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     if ok {
         s.doc.dirty = false
@@ -309,14 +333,13 @@ pub fn AppState.export_quick_save(mut s: AppState, notify: bool) -> Option<str> 
     }
 }
 
-pub fn AppState.export_save_as(mut s: AppState) -> bool needs { redshot_native.RedshotSys } {
+pub fn AppState.export_save_as(mut s: AppState) -> bool needs { redshot_native.RedshotSys, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
         return false
     }
-    let now: u64 = redshot_native.local_unix_secs()
-    let fname: str = redshot_core.format_capture_filename(now, s.doc.source_title, s.config.default_format)
+    let fname: str = redshot_core.format_capture_filename_now(s.doc.source_title, s.config.default_format)
     let .Some(chosen) = redshot_native.save_as_dialog(s.config.save_dir, fname) else { return false }
-    let fmt: i32 = fmt_id_from_path(chosen)
+    let fmt: redshot_core.ImageFormat = redshot_core.image_format_from_path(chosen)
     let ok: bool = redshot_native.save_image(chosen, fmt, s.config.jpeg_quality, s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     if ok {
         s.doc.dirty = false
@@ -329,9 +352,12 @@ pub fn AppState.export_save_as(mut s: AppState) -> bool needs { redshot_native.R
 
 pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode, force_ocr: bool) needs {
     redshot_native.RedshotSys,
+    std.sys.Clock,
+    std.sys.Env,
     std.sys.Fs,
+    std.sys.Process,
 } {
-    let was_open: bool = redshot_native.editor_is_open()
+    let was_open: bool = redshot_native.win_is_open()
     if was_open {
         s.close_editor_to_tray()
     }
@@ -381,12 +407,19 @@ pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode, for
     s.zoom_fit = true
     s.zoom_pct = 100
     s.recomposite()
-    s.status_msg = "Captured ${cw} x ${ch} — Annotate, G=Beautify, O=OCR, Ctrl+P=Pin, Ctrl+C=Copy"
 
     if force_ocr {
         let _ = s.export_ocr_clipboard(true)
         if was_open { s.open_editor_window(false) }
         return
+    }
+
+    // Automatically copy finished screenshot to clipboard immediately!
+    let auto_copied: bool = s.maybe_auto_copy()
+    s.status_msg = if auto_copied {
+        "Captured ${cw} x ${ch} (copied to clipboard) — Annotate, G=Beautify, O=OCR, Ctrl+P=Pin"
+    } else {
+        "Captured ${cw} x ${ch} — Annotate, G=Beautify, O=OCR, Ctrl+P=Pin, Ctrl+C=Copy"
     }
 
     let action: redshot_core.PostCaptureAction = redshot_core.parse_post_action(s.config.post_action)
@@ -401,7 +434,12 @@ pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode, for
     if dest == redshot_native.DEST_EDITOR {
         s.open_editor_window(false)
     } else if dest == redshot_native.DEST_CLIPBOARD {
-        let _ = s.export_copy_clipboard(true)
+        if auto_copied {
+            s.status_msg = "Copied ${cw} x ${ch} to clipboard (CF_DIB + PNG)"
+            redshot_native.tray_notify("Redshot", "Copied ${cw} x ${ch} to clipboard")
+        } else {
+            let _ = s.export_copy_clipboard(true)
+        }
         if was_open { s.open_editor_window(false) }
     } else if dest == redshot_native.DEST_OCR_CLIPBOARD {
         let _ = s.export_ocr_clipboard(true)
@@ -413,7 +451,9 @@ pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode, for
         let _ = s.export_quick_save(true)
         if was_open { s.open_editor_window(false) }
     } else if dest == redshot_native.DEST_COPY_AND_SAVE {
-        let _ = s.export_copy_clipboard(false)
+        if !auto_copied {
+            let _ = s.export_copy_clipboard(false)
+        }
         let _ = s.export_quick_save(false)
         redshot_native.tray_notify("Redshot", "Copied & saved ${cw} x ${ch}")
         if was_open { s.open_editor_window(false) }

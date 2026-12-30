@@ -1,5 +1,8 @@
 Package {
     name: "redshot_core"
-    version: "0.3.1"
-    deps: []
+    version: "0.4.0"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "text.font", source: .Blood }
+    ]
 }

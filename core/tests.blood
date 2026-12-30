@@ -194,3 +194,98 @@ test "cross platform path joining and incremental rasterize" {
     let idx: u64 = (6u64 * 32u64 + 6u64) * 4u64
     assert(buf[idx] == 255u8 && buf[idx + 1u64] == 24u8 && buf[idx + 2u64] == 64u8)
 }
+
+test "pure blood png jpeg bmp and win32 dib encoding roundtrip" {
+    let px: Vec<u8> = make_checker_rgba(32u32, 24u32)
+    let png_opt: Option<Vec<u8>> = encode_image_bytes(32u32, 24u32, px.view_of(), .Png, 92u32)
+    assert(png_opt is .Some(_))
+    if png_opt is .Some(png) {
+        assert(png.len() > 24u64)
+        assert(png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8)
+        let dec = decode_image_to_rgba(png.view_of())
+        assert(dec is .Some(_))
+        if dec is .Some((dw, dh, rgba)) {
+            assert(dw == 32u32 && dh == 24u32)
+            assert(rgba.len() == 32u64 * 24u64 * 4u64)
+        }
+    }
+    let jpg_opt: Option<Vec<u8>> = encode_image_bytes(32u32, 24u32, px.view_of(), .Jpg, 90u32)
+    assert(jpg_opt is .Some(_))
+    if jpg_opt is .Some(jpg) {
+        assert(jpg.len() > 16u64 && jpg[0u64] == 255u8 && jpg[1u64] == 216u8)
+    }
+    let bmp_opt: Option<Vec<u8>> = encode_image_bytes(32u32, 24u32, px.view_of(), .Bmp, 90u32)
+    assert(bmp_opt is .Some(_))
+    if bmp_opt is .Some(bmp) {
+        assert(bmp.len() > 54u64 && bmp[0u64] == 66u8 && bmp[1u64] == 77u8)
+    }
+    let dib: Vec<u8> = encode_win32_dib_bytes(32u32, 24u32, px.view_of())
+    assert(dib.len() == 40u64 + 32u64 * 24u64 * 4u64)
+    assert(dib[0u64] == 40u8)
+}
+
+test "auto copy clipboard defaults true including legacy config json" {
+    let cfg = AppConfig.default_for("C:\\Users\\demo\\Pictures")
+    assert(cfg.auto_copy_clipboard)
+    // Legacy config JSON without auto_copy_clipboard field should default to true
+    let legacy_json: str = "{\"save_dir\":\"Shots\",\"default_format\":\"png\",\"jpeg_quality\":92,\"post_action\":\"ask\",\"include_cursor\":false,\"play_sound\":true,\"start_with_windows\":false,\"minimize_to_tray\":true,\"last_region_valid\":false,\"last_rx\":0,\"last_ry\":0,\"last_rw\":0,\"last_rh\":0,\"window_has_placement\":false,\"window_x\":0,\"window_y\":0,\"window_w\":1180,\"window_h\":760,\"window_maximized\":false}"
+    let parsed: Option<AppConfig> = try {
+        .Some(std.json.decode<AppConfig>(legacy_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    assert(parsed is .Some(_))
+    if parsed is .Some(p) {
+        assert(p.auto_copy_clipboard)
+    }
+}
+
+test "pure blood editor ui renders hits buttons toggles settings and handles shortcuts" {
+    let ui: EditorUi = EditorUi.new(UiFonts.empty(), 1200, 760)
+    let px: Vec<u8> = make_checker_rgba(160u32, 120u32)
+    ui.set_image(160u32, 120u32, px.view_of())
+    let vm: EditorViewModel = EditorViewModel {
+        tool_id: 0,
+        color_rgba: 0xFF1840FFu32,
+        stroke_w: 4,
+        censor_str: 12,
+        can_undo: false,
+        can_redo: false,
+        has_anns: false,
+        zoom_fit: true,
+        zoom_pct: 100,
+        post_act: 0,
+        fmt_id: 0,
+        inc_cur: false,
+        play_snd: true,
+        autostart: false,
+        auto_copy: true,
+        prtscn_ok: true,
+        status_txt: "Ready",
+        text_draft: "NOTE",
+        gpu_name: "Vulkan 1.4",
+    }
+    ui.render(vm)
+    assert(ui.fb_bgra.len() == 1200u64 * 760u64 * 4u64)
+    assert(ui.btns.len() > 25u64)
+    assert(ui.disp_w == 160 && ui.disp_h == 120)
+
+    // Keyboard shortcuts work directly in pure Blood
+    assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 67, MOD_CTRL) is .Copy)
+    assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 71, 0) is .Beautify)
+    assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 82, 0) is .SelectTool(_))
+
+    // Dragging on the rendered screenshot canvas commits mapped image coordinates
+    let _ = ui.handle_raw_event(0, WIN_EV_MOUSE_DOWN, ui.disp_x + 10, ui.disp_y + 12)
+    let _ = ui.handle_raw_event(0, WIN_EV_MOUSE_MOVE, ui.disp_x + 50, ui.disp_y + 60)
+    let commit = ui.handle_raw_event(0, WIN_EV_MOUSE_UP, ui.disp_x + 50, ui.disp_y + 60)
+    assert(commit is .DragCommit { .. })
+
+    // Opening Settings modal exposes Auto-Copy toggle
+    ui.show_settings = true
+    ui.render(vm)
+    let mx: i32 = (1200 - 480) / 2
+    let my: i32 = (760 - 416) / 2
+    let toggled = ui.handle_raw_event(0, WIN_EV_MOUSE_DOWN, mx + 40, my + 215)
+    assert(toggled is .ToggleAutoCopy)
+}

@@ -264,95 +264,14 @@ void rs_os_tray_stop(void) {
     }
 }
 
-void rs_os_tray_notify(const uint8_t *title, size_t tlen, const uint8_t *body, size_t blen) {
-    char tb[128], bb[512];
-    size_t tn = tlen < sizeof(tb) - 1 ? tlen : sizeof(tb) - 1;
-    size_t bn = blen < sizeof(bb) - 1 ? blen : sizeof(bb) - 1;
-    memcpy(tb, title ? (const char *)title : "Redshot", tn); tb[tn] = '\0';
-    memcpy(bb, body ? (const char *)body : "", bn); bb[bn] = '\0';
-    pid_t pid = fork();
-    if (pid == 0) {
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
-        execlp("notify-send", "notify-send", "-a", "Redshot", tb, bb, (char *)NULL);
-        _exit(0);
-    }
-}
-
+void rs_os_tray_notify(const uint8_t *t, size_t tl, const uint8_t *b, size_t bl) { (void)t; (void)tl; (void)b; (void)bl; }
 int32_t rs_os_prtscn_registered(void) { return g_prtscn_ok ? 1 : 0; }
 int32_t rs_os_claim_prtscn(void)      { return g_prtscn_ok ? 1 : 0; }
-
-int32_t rs_os_local_appdata(uint8_t *out_buf, size_t out_cap) {
-    if (!out_buf || out_cap == 0) return 0;
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    char tmp[512];
-    if (xdg && xdg[0]) {
-        snprintf(tmp, sizeof(tmp), "%s", xdg);
-    } else {
-        const char *home = getenv("HOME");
-        if (!home || !home[0]) return 0;
-        snprintf(tmp, sizeof(tmp), "%s/.config", home);
-    }
-    size_t n = strlen(tmp);
-    if (n > out_cap) n = out_cap;
-    memcpy(out_buf, tmp, n);
-    return (int32_t)n;
-}
-
-int32_t rs_os_pictures_dir(uint8_t *out_buf, size_t out_cap) {
-    if (!out_buf || out_cap == 0) return 0;
-    const char *home = getenv("HOME");
-    if (!home || !home[0]) return 0;
-    char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s/Pictures", home);
-    size_t n = strlen(tmp);
-    if (n > out_cap) n = out_cap;
-    memcpy(out_buf, tmp, n);
-    return (int32_t)n;
-}
-
-uint64_t rs_os_local_unix_secs(void) {
-    time_t now = time(NULL);
-    struct tm lt;
-    localtime_r(&now, &lt);
-    return (uint64_t)(now + lt.tm_gmtoff);
-}
-
-void rs_os_open_folder(const uint8_t *path, size_t len) {
-    if (!path || len == 0) return;
-    char pbuf[1024];
-    size_t n = len < sizeof(pbuf) - 1 ? len : sizeof(pbuf) - 1;
-    memcpy(pbuf, path, n); pbuf[n] = '\0';
-    mkdir(pbuf, 0755);
-    pid_t pid = fork();
-    if (pid == 0) {
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
-        execlp("xdg-open", "xdg-open", pbuf, (char *)NULL);
-        _exit(0);
-    }
-}
-
-void rs_os_set_autostart(int32_t enabled) {
-    const char *home = getenv("HOME");
-    if (!home || !home[0]) return;
-    char dir[512], file[600];
-    snprintf(dir, sizeof(dir), "%s/.config/autostart", home);
-    snprintf(file, sizeof(file), "%s/redshot.desktop", dir);
-    if (!enabled) {
-        unlink(file);
-        return;
-    }
-    mkdir(dir, 0755);
-    char exe[512];
-    ssize_t el = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (el <= 0) strcpy(exe, "redshot");
-    else exe[el] = '\0';
-    FILE *f = fopen(file, "w");
-    if (f) {
-        fprintf(f, "[Desktop Entry]\nType=Application\nName=Redshot\nExec=\"%s\" --tray\nX-GNOME-Autostart-enabled=true\n", exe);
-        fclose(f);
-    }
-}
-
+int32_t rs_os_pictures_dir(uint8_t *out_buf, size_t out_cap) { (void)out_buf; (void)out_cap; return 0; }
+void rs_os_open_folder(const uint8_t *path, size_t len) { (void)path; (void)len; }
+void rs_os_set_autostart(int32_t enabled) { (void)enabled; }
 void rs_os_play_shutter(void) {}
+int32_t rs_clipboard_set_dib_and_png(const uint8_t *d, size_t dl, const uint8_t *p, size_t pl) { (void)d; (void)dl; (void)p; (void)pl; return 0; }
+int32_t rs_clipboard_set_text(const uint8_t *u, size_t l) { (void)u; (void)l; return 0; }
+int32_t rs_dialog_save_as(const uint8_t *d, size_t dl, const uint8_t *n, size_t nl, uint8_t *o, size_t oc) { (void)d; (void)dl; (void)n; (void)nl; (void)o; (void)oc; return 0; }
+int32_t rs_ocr_extract_rgba(uint32_t w, uint32_t h, const uint8_t *r, size_t rl, uint8_t *o, size_t oc) { (void)w; (void)h; (void)r; (void)rl; (void)o; (void)oc; return 0; }

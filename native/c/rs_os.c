@@ -4,6 +4,7 @@
 #include "rs_native.h"
 
 #include <windows.h>
+#include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <mmsystem.h>
@@ -347,7 +348,7 @@ static DWORD WINAPI pump_thread_proc(LPVOID arg) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_RS_TRAY;
         nid.hIcon = rs_os_get_app_icon(0);
-        wcsncpy(nid.szTip, L"Redshot v0.3.1 — PrintScreen / Ctrl+Alt+S", 127);
+        wcsncpy(nid.szTip, L"Redshot v0.4.0 — PrintScreen / Ctrl+Alt+S", 127);
         if (Shell_NotifyIconW(NIM_ADD, &nid)) {
             g_tray_added = 1;
         }
@@ -446,15 +447,6 @@ int32_t rs_os_claim_prtscn(void) {
     return rs_os_prtscn_registered();
 }
 
-int32_t rs_os_local_appdata(uint8_t *out_buf, size_t out_cap) {
-    if (out_buf == NULL || out_cap == 0) return 0;
-    PWSTR p = NULL;
-    if (FAILED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &p)) || p == NULL) return 0;
-    int n = WideCharToMultiByte(CP_UTF8, 0, p, -1, (char *)out_buf, (int)out_cap, NULL, NULL);
-    CoTaskMemFree(p);
-    return (n > 1) ? (n - 1) : 0;
-}
-
 int32_t rs_os_pictures_dir(uint8_t *out_buf, size_t out_cap) {
     if (out_buf == NULL || out_cap == 0) return 0;
     PWSTR p = NULL;
@@ -464,17 +456,84 @@ int32_t rs_os_pictures_dir(uint8_t *out_buf, size_t out_cap) {
     return (n > 1) ? (n - 1) : 0;
 }
 
-uint64_t rs_os_local_unix_secs(void) {
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    FILETIME ft;
-    SystemTimeToFileTime(&st, &ft);
-    ULARGE_INTEGER u;
-    u.LowPart = ft.dwLowDateTime;
-    u.HighPart = ft.dwHighDateTime;
-    const uint64_t EPOCH_DIFF = 116444736000000000ULL;
-    if (u.QuadPart < EPOCH_DIFF) return 0;
-    return (u.QuadPart - EPOCH_DIFF) / 10000000ULL;
+static HGLOBAL alloc_hglobal_copy(const uint8_t *src, size_t len) {
+    if (src == NULL || len == 0) return NULL;
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (hg == NULL) return NULL;
+    void *dst = GlobalLock(hg);
+    if (dst == NULL) { GlobalFree(hg); return NULL; }
+    memcpy(dst, src, len);
+    GlobalUnlock(hg);
+    return hg;
+}
+
+int32_t rs_clipboard_set_dib_and_png(const uint8_t *dib, size_t dib_len,
+                                     const uint8_t *png, size_t png_len) {
+    HGLOBAL h_dib = alloc_hglobal_copy(dib, dib_len);
+    HGLOBAL h_png = alloc_hglobal_copy(png, png_len);
+    if (h_dib == NULL && h_png == NULL) return 0;
+
+    int ok = 0;
+    if (OpenClipboard(NULL)) {
+        EmptyClipboard();
+        if (h_dib != NULL && SetClipboardData(CF_DIB, h_dib) != NULL) { h_dib = NULL; ok = 1; }
+        if (h_png != NULL) {
+            UINT png_fmt = RegisterClipboardFormatW(L"PNG");
+            if (png_fmt != 0 && SetClipboardData(png_fmt, h_png) != NULL) { h_png = NULL; ok = 1; }
+        }
+        CloseClipboard();
+    }
+    if (h_dib != NULL) GlobalFree(h_dib);
+    if (h_png != NULL) GlobalFree(h_png);
+    return ok;
+}
+
+int32_t rs_clipboard_set_text(const uint8_t *utf8, size_t len) {
+    if (utf8 == NULL || len == 0) return 0;
+    wchar_t *w = utf8_to_wide_alloc(utf8, len);
+    if (w == NULL) return 0;
+    size_t bytes = (wcslen(w) + 1) * sizeof(wchar_t);
+    HGLOBAL hg = alloc_hglobal_copy((const uint8_t *)w, bytes);
+    free(w);
+    if (hg == NULL) return 0;
+    int ok = 0;
+    if (OpenClipboard(NULL)) {
+        EmptyClipboard();
+        if (SetClipboardData(CF_UNICODETEXT, hg) != NULL) { hg = NULL; ok = 1; }
+        CloseClipboard();
+    }
+    if (hg != NULL) GlobalFree(hg);
+    return ok;
+}
+
+int32_t rs_dialog_save_as(const uint8_t *default_dir, size_t dir_len,
+                          const uint8_t *default_name, size_t name_len,
+                          uint8_t *out_path, size_t out_cap) {
+    if (out_path == NULL || out_cap == 0) return 0;
+    wchar_t *wdir = utf8_to_wide_alloc(default_dir, dir_len);
+    wchar_t *wname = utf8_to_wide_alloc(default_name, name_len);
+    wchar_t file_buf[MAX_PATH * 2];
+    ZeroMemory(file_buf, sizeof(file_buf));
+    if (wname != NULL) wcsncpy(file_buf, wname, (MAX_PATH * 2) - 1);
+
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.lpstrFilter = L"PNG Image (*.png)\0*.png\0JPEG Image (*.jpg)\0*.jpg\0Bitmap (*.bmp)\0*.bmp\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = MAX_PATH * 2;
+    ofn.lpstrInitialDir = (wdir != NULL && wdir[0] != L'\0') ? wdir : NULL;
+    ofn.lpstrDefExt = L"png";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    int32_t out_n = 0;
+    if (GetSaveFileNameW(&ofn)) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, (char *)out_path, (int)out_cap, NULL, NULL);
+        if (n > 1) out_n = n - 1;
+    }
+    free(wdir);
+    free(wname);
+    return out_n;
 }
 
 void rs_os_open_folder(const uint8_t *path, size_t len) {

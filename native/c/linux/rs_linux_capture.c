@@ -81,119 +81,7 @@ void rs_cap_free(uint64_t handle) {
 }
 
 // ============================================================================
-// Wayland fallback capture via grim (outputs raw P6 PPM on stdout)
-// ============================================================================
-
-static RsCapture *capture_via_grim(const char *geom_arg, const char *title) {
-    int fds[2];
-    if (pipe(fds) != 0) return NULL;
-    pid_t pid = fork();
-    if (pid < 0) { close(fds[0]); close(fds[1]); return NULL; }
-    if (pid == 0) {
-        close(fds[0]);
-        dup2(fds[1], STDOUT_FILENO);
-        close(fds[1]);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
-        if (geom_arg && geom_arg[0]) {
-            execlp("grim", "grim", "-g", geom_arg, "-t", "ppm", "-", (char *)NULL);
-        } else {
-            execlp("grim", "grim", "-t", "ppm", "-", (char *)NULL);
-        }
-        _exit(127);
-    }
-    close(fds[1]);
-    size_t cap = 1024 * 1024, len = 0;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    if (!buf) { close(fds[0]); waitpid(pid, NULL, 0); return NULL; }
-    for (;;) {
-        if (len + 65536 > cap) {
-            cap *= 2;
-            uint8_t *nb = (uint8_t *)realloc(buf, cap);
-            if (!nb) { free(buf); close(fds[0]); waitpid(pid, NULL, 0); return NULL; }
-            buf = nb;
-        }
-        ssize_t r = read(fds[0], buf + len, cap - len);
-        if (r <= 0) {
-            if (r < 0 && errno == EINTR) continue;
-            break;
-        }
-        len += (size_t)r;
-    }
-    close(fds[0]);
-    int st = 0;
-    waitpid(pid, &st, 0);
-    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || len < 16 || buf[0] != 'P' || buf[1] != '6') {
-        free(buf);
-        return NULL;
-    }
-    // Parse P6 PPM header (skipping comments)
-    size_t p = 2;
-    int vals[3] = { 0, 0, 0 };
-    for (int vi = 0; vi < 3; vi++) {
-        while (p < len) {
-            if (buf[p] == '#') { while (p < len && buf[p] != '\n') p++; }
-            else if (buf[p] == ' ' || buf[p] == '\t' || buf[p] == '\r' || buf[p] == '\n') p++;
-            else break;
-        }
-        int v = 0;
-        while (p < len && buf[p] >= '0' && buf[p] <= '9') { v = v * 10 + (buf[p] - '0'); p++; }
-        vals[vi] = v;
-    }
-    if (p < len) p++; // single whitespace after maxval
-    int w = vals[0], h = vals[1];
-    if (w <= 0 || h <= 0 || p + (size_t)w * (size_t)h * 3 > len) { free(buf); return NULL; }
-
-    RsCapture *c = cap_alloc((uint32_t)w, (uint32_t)h, title);
-    if (!c) { free(buf); return NULL; }
-    const uint8_t *rgb = buf + p;
-    size_t npx = (size_t)w * (size_t)h;
-    for (size_t i = 0; i < npx; i++) {
-        c->rgba[i * 4 + 0] = rgb[i * 3 + 0];
-        c->rgba[i * 4 + 1] = rgb[i * 3 + 1];
-        c->rgba[i * 4 + 2] = rgb[i * 3 + 2];
-        c->rgba[i * 4 + 3] = 255;
-    }
-    free(buf);
-    return c;
-}
-
-static int run_slurp(char *out_geom, size_t cap, int32_t *out_rect) {
-    int fds[2];
-    if (pipe(fds) != 0) return 0;
-    pid_t pid = fork();
-    if (pid < 0) { close(fds[0]); close(fds[1]); return 0; }
-    if (pid == 0) {
-        close(fds[0]);
-        dup2(fds[1], STDOUT_FILENO);
-        close(fds[1]);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
-        execlp("slurp", "slurp", "-c", "#f5163aff", "-b", "#0a0a0e80", (char *)NULL);
-        _exit(127);
-    }
-    close(fds[1]);
-    size_t n = 0;
-    while (n + 1 < cap) {
-        ssize_t r = read(fds[0], out_geom + n, cap - 1 - n);
-        if (r <= 0) break;
-        n += (size_t)r;
-    }
-    close(fds[0]);
-    out_geom[n] = '\0';
-    int st = 0;
-    waitpid(pid, &st, 0);
-    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || n == 0) return 0;
-    while (n > 0 && (out_geom[n - 1] == '\n' || out_geom[n - 1] == '\r')) out_geom[--n] = '\0';
-    int x = 0, y = 0, w = 0, h = 0;
-    if (sscanf(out_geom, "%d,%d %dx%d", &x, &y, &w, &h) == 4 && out_rect) {
-        out_rect[0] = x; out_rect[1] = y; out_rect[2] = w; out_rect[3] = h;
-    }
-    return 1;
-}
-
-// ============================================================================
-// X11 Direct Root Capture (XGetImage)
+// X11 Direct Root Capture (XGetImage) — Wayland grim/slurp & headless fallback live in Blood!
 // ============================================================================
 
 static RsCapture *capture_x11_rect(int x, int y, int w, int h, const char *title) {
@@ -250,47 +138,16 @@ static RsCapture *capture_x11_rect(int x, int y, int w, int h, const char *title
     return c;
 }
 
-// Synthetic test gradient capture ONLY when headless (e.g. CI / SSH without X11/Wayland display)
-static RsCapture *capture_headless_fallback(int w, int h) {
-    RsCapture *c = cap_alloc((uint32_t)w, (uint32_t)h, "Redshot Linux");
-    if (!c) return NULL;
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            size_t i = ((size_t)y * (size_t)w + (size_t)x) * 4;
-            c->rgba[i + 0] = (uint8_t)(24 + (x * 48) / w);
-            c->rgba[i + 1] = (uint8_t)(22 + (y * 28) / h);
-            c->rgba[i + 2] = (uint8_t)(34 + ((x + y) * 42) / (w + h));
-            c->rgba[i + 3] = 255;
-        }
-    }
-    return c;
-}
-
 uint64_t rs_capture_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t include_cursor) {
     (void)include_cursor;
     if (w <= 0 || h <= 0) return 0;
-    if (getenv("WAYLAND_DISPLAY") != NULL) {
-        char geom[64];
-        snprintf(geom, sizeof(geom), "%d,%d %dx%d", x, y, w, h);
-        RsCapture *wc = capture_via_grim(geom, "Region");
-        if (wc) return (uint64_t)(uintptr_t)wc;
-    }
     RsCapture *c = capture_x11_rect(x, y, w, h, "Region");
     return (uint64_t)(uintptr_t)c;
 }
 
 uint64_t rs_capture_fullscreen(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len) {
     (void)include_cursor;
-    RsCapture *c = NULL;
-    if (getenv("WAYLAND_DISPLAY") != NULL) {
-        c = capture_via_grim(NULL, "FullScreen");
-    }
-    if (!c) {
-        c = capture_x11_rect(0, 0, 0, 0, "FullScreen");
-    }
-    if (!c && !getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) {
-        c = capture_headless_fallback(1280, 720);
-    }
+    RsCapture *c = capture_x11_rect(0, 0, 0, 0, "FullScreen");
     if (!c) return 0;
     if (out_rect && out_rect_len >= 4) {
         out_rect[0] = 0; out_rect[1] = 0; out_rect[2] = (int32_t)c->w; out_rect[3] = (int32_t)c->h;
@@ -342,18 +199,6 @@ uint64_t rs_capture_active_window(int32_t include_cursor, int32_t *out_rect, siz
 
 uint64_t rs_capture_region_interactive(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len) {
     (void)include_cursor;
-    if (getenv("WAYLAND_DISPLAY") != NULL) {
-        char geom[128];
-        int32_t r[4] = { 0, 0, 0, 0 };
-        if (run_slurp(geom, sizeof(geom), r)) {
-            RsCapture *wc = capture_via_grim(geom, "Region");
-            if (wc) {
-                if (out_rect && out_rect_len >= 4) memcpy(out_rect, r, sizeof(r));
-                return (uint64_t)(uintptr_t)wc;
-            }
-        }
-    }
-
     RsX11Api *x11 = rs_x11_api();
     if (!x11 || !x11->loaded) return 0;
     RsDisplay *dpy = x11->XOpenDisplay(NULL);

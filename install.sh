@@ -15,7 +15,7 @@ echo "  ----------------------------------------------------------"
 
 ARCH="$(uname -m)"
 if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "amd64" ]; then
-    echo "Error: Prebuilt Linux binary is x86_64 (detected: $ARCH). Build from source with Blood v0.0.26+." >&2
+    echo "Error: Prebuilt Linux binary is x86_64 (detected: $ARCH). Build from source with Blood v0.0.28+." >&2
     exit 1
 fi
 

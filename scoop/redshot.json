@@ -1,12 +1,12 @@
 {
-    "version": "0.3.1",
+    "version": "0.4.0",
     "description": "Native Blood + Vulkan screenshot capture and annotation editor (Greenshot replacement)",
     "homepage": "https://github.com/reyjakai/redshot",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/reyjakai/redshot/releases/download/v0.3.1/redshot.exe",
-            "hash": "0ab3c8dc716bed5470e9867a7dccb2d8b5f44e5044ec0c0ea7f276ccb0a8a524"
+            "url": "https://github.com/reyjakai/redshot/releases/download/v0.4.0/redshot.exe",
+            "hash": "e003e913ba80131e8c68ae233a6162c37e672c725cf4d4f91e5bd544d1beaeaa"
         }
     },
     "bin": "redshot.exe",

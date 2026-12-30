@@ -4,7 +4,7 @@ namespace redshot_core
 // Redshot Core Domain Model, Editor Document, Undo/Redo & Config
 // ============================================================================
 
-pub const APP_VERSION: str = "0.3.1"
+pub const APP_VERSION: str = "0.4.0"
 pub const APP_NAME: str = "Redshot"
 
 @derive(Copy, Eq, std.Json)
@@ -412,6 +412,7 @@ pub struct AppConfig {
     pub include_cursor: bool
     pub play_sound: bool
     pub start_with_windows: bool
+    pub auto_copy_clipboard: bool = true
     pub minimize_to_tray: bool
     pub last_region_valid: bool
     pub last_rx: i32
@@ -456,6 +457,7 @@ pub fn AppConfig.default_for(pictures_dir: str) -> AppConfig {
         include_cursor: false,
         play_sound: true,
         start_with_windows: false,
+        auto_copy_clipboard: true,
         minimize_to_tray: true,
         last_region_valid: false,
         last_rx: 0,
@@ -480,6 +482,7 @@ pub fn AppConfig.duplicate(c: AppConfig) -> AppConfig {
         include_cursor: c.include_cursor,
         play_sound: c.play_sound,
         start_with_windows: c.start_with_windows,
+        auto_copy_clipboard: c.auto_copy_clipboard,
         minimize_to_tray: c.minimize_to_tray,
         last_region_valid: c.last_region_valid,
         last_rx: c.last_rx,
@@ -594,8 +597,7 @@ pub fn sanitize_title_slug(raw: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-pub fn format_capture_filename(local_unix_secs: u64, title: str, ext: str) -> str {
-    let ts: str = format_timestamp_slug(local_unix_secs)
+pub fn format_capture_filename_with_slug(ts_slug: str, title: str, ext: str) -> str {
     let clean_ext: str = if ext == "jpg" || ext == "jpeg" {
         "jpg"
     } else if ext == "bmp" {
@@ -605,8 +607,25 @@ pub fn format_capture_filename(local_unix_secs: u64, title: str, ext: str) -> st
     }
     let slug: str = sanitize_title_slug(title)
     if slug.is_empty() {
-        "redshot_${ts}.${clean_ext}"
+        "redshot_${ts_slug}.${clean_ext}"
     } else {
-        "redshot_${ts}_${slug}.${clean_ext}"
+        "redshot_${ts_slug}_${slug}.${clean_ext}"
     }
+}
+
+pub fn format_capture_filename(local_unix_secs: u64, title: str, ext: str) -> str {
+    let ts: str = format_timestamp_slug(local_unix_secs)
+    format_capture_filename_with_slug(ts, title, ext)
+}
+
+/// Formats a capture filename using Blood 0.0.28's native `std.sys.Clock` + `std.time.local` (zero C!).
+pub fn format_capture_filename_now(title: str, ext: str) -> str needs { std.sys.Clock } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let dt: std.time.DateTime = try {
+        std.time.local(now)?
+    } catch {
+        std.sys.IoError { .. } => std.time.at_offset(now, 0),
+    }
+    let ts: str = std.time.format_civil(dt, "%Y-%m-%d_%H-%M-%S")
+    format_capture_filename_with_slug(ts, title, ext)
 }

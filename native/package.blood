@@ -1,6 +1,6 @@
 Package {
     name: "redshot_native"
-    version: "0.3.1"
+    version: "0.4.0"
     deps: [
         Dep { name: "redshot_core" }
     ]
@@ -10,11 +10,10 @@ Package {
             c_sources: [
                 "c/rs_capture.c",
                 "c/rs_os.c",
-                "c/rs_wic.c",
                 "c/rs_ocr.c",
                 "c/rs_pin.c",
                 "c/rs_vulkan.c",
-                "c/rs_editor.c"
+                "c/rs_window.c"
             ]
             include_dirs: ["c"]
             c_flags: [
@@ -40,20 +39,16 @@ Package {
                 "comdlg32",
                 "advapi32",
                 "ole32",
-                "oleaut32",
                 "uuid",
                 "runtimeobject",
-                "windowscodecs",
-                "winmm",
-                "shlwapi"
+                "winmm"
             ]
         }
         linux: Link {
             c_sources: [
-                "c/linux/rs_linux_io.c",
-                "c/linux/rs_linux_vulkan.c",
+                "c/rs_vulkan.c",
                 "c/linux/rs_linux_capture.c",
-                "c/linux/rs_linux_editor.c",
+                "c/linux/rs_linux_window.c",
                 "c/linux/rs_linux_os.c"
             ]
             include_dirs: ["c", "c/linux"]
