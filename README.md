@@ -88,7 +88,7 @@ curl -fsSL https://raw.githubusercontent.com/reyjakai/redshot/main/install.sh | 
 *Lazy-loaded on `Open in Vulkan Editor` — spins up `vulkan-1.dll` (`VK_KHR_win32_surface` + `VK_KHR_swapchain`) only while editing, then tears down 100% of GPU state when closed back to the system tray.*
 
 <p align="center">
-  <img src="assets/screenshot-editor.png" alt="Redshot v0.2.0 Native Vulkan 1.4 Annotation Editor" width="100%" />
+  <img src="assets/screenshot-editor.png" alt="Redshot v0.4.2 Native Vulkan 1.4 Annotation Editor" width="100%" />
 </p>
 
 ### Frozen-Screen Multi-Monitor Capture, 8× Pixel Loupe & After-Capture Menu
@@ -108,7 +108,7 @@ Measured live on Windows 11 (`5120 × 1440` dual-monitor, `NVIDIA GeForce RTX 40
   <img src="assets/benchmarks.png" alt="Redshot vs Greenshot Live Benchmarks" width="100%" />
 </p>
 
-| Metric | **Redshot `v0.4.1` (Blood 0.0.28 + Vulkan)** | **Greenshot (`.NET`)** | Improvement |
+| Metric | **Redshot `v0.4.2` (Blood 0.0.28 + Vulkan)** | **Greenshot (`.NET`)** | Improvement |
 | :--- | :---: | :---: | :---: |
 | **`PrintScreen` → Crosshair** | **`3.96–5.35 ms`** *(sub-frame!)* | `~110–160 ms` | **~25–30× faster** |
 | **Install Size on Disk** | **`1.15 MiB`** (single `.exe`, incl. pure-Blood UI/fonts/codecs/updater) | `12.85 MiB` (100 files + `.NET`) | **11.2× smaller** |

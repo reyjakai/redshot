@@ -311,9 +311,9 @@ RsVkCtx *rs_vk_create(RsDisplay *dpy, RsWindow win, uint32_t w, uint32_t h) {
     VkApplicationInfo app = {0};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "Redshot";
-    app.applicationVersion = VK_MAKE_VERSION(0, 4, 0);
+    app.applicationVersion = VK_MAKE_VERSION(0, 4, 2);
     app.pEngineName = "RedshotVulkan";
-    app.engineVersion = VK_MAKE_VERSION(0, 4, 0);
+    app.engineVersion = VK_MAKE_VERSION(0, 4, 2);
     app.apiVersion = VK_API_VERSION_1_3;
 
     VkInstanceCreateInfo ici = {0};

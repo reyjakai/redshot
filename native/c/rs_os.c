@@ -351,7 +351,7 @@ static DWORD WINAPI pump_thread_proc(LPVOID arg) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_RS_TRAY;
         nid.hIcon = rs_os_get_app_icon(0);
-        wcsncpy(nid.szTip, L"Redshot v0.4.1 — PrintScreen / Ctrl+Alt+S", 127);
+        wcsncpy(nid.szTip, L"Redshot v0.4.2 — PrintScreen / Ctrl+Alt+S", 127);
         if (Shell_NotifyIconW(NIM_ADD, &nid)) {
             g_tray_added = 1;
         }
