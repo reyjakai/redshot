@@ -41,6 +41,9 @@ priv fn assert_png_roundtrip_exact(tag: str, w: u32, h: u32, rgba: [u8]) needs {
 test "capture method names match cli contract" {
     assert(capture_method_name(CAP_METHOD_WGC) == "wgc")
     assert(capture_method_name(CAP_METHOD_PRINTWINDOW) == "printwindow")
+    assert(capture_method_name(CAP_METHOD_XSHM) == "xshm")
+    assert(capture_method_name(CAP_METHOD_X11) == "x11")
+    assert(capture_method_name(CAP_METHOD_WAYLAND) == "wayland")
     assert(capture_method_name(CAP_METHOD_SCREEN) == "screen")
 }
 

@@ -64,15 +64,22 @@ extern "C" {
 #define RS_CUR_MOVE                 3
 #define RS_CUR_IBEAM                4
 
-// Window capture methods reported in CLI JSON ("method": "wgc" | "printwindow" | "screen")
+// Capture methods reported in CLI JSON ("method": "wgc" | "printwindow" | "screen" | "xshm" | "x11" | "wayland")
 #define RS_CAP_METHOD_SCREEN        0
 #define RS_CAP_METHOD_WGC           1
 #define RS_CAP_METHOD_PRINTWINDOW   2
+#define RS_CAP_METHOD_X11           3
+#define RS_CAP_METHOD_XSHM          4
+#define RS_CAP_METHOD_WAYLAND       5
 #define RS_WIN_ERR_MINIMIZED       -1
 
 // Capture handle API (rs_capture.c / linux/rs_linux_capture.c)
 void     rs_init_dpi_awareness(void);
 void     rs_sleep_ms(uint32_t ms);
+void     rs_set_display(const uint8_t *disp_utf8, size_t disp_len);
+int32_t  rs_has_display_override(void);
+int32_t  rs_last_error(uint8_t *out_buf, size_t out_cap);
+int32_t  rs_last_capture_method(void);
 uint64_t rs_capture_region_interactive(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len);
 int32_t  rs_select_region_rect(int32_t *out_rect, size_t out_rect_len);
 uint64_t rs_capture_active_window(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len);
@@ -81,6 +88,13 @@ uint64_t rs_capture_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t inc
 uint64_t rs_capture_window_hwnd(uint64_t hwnd, int32_t include_cursor,
                                 int32_t *out_rect, size_t out_rect_len,
                                 int32_t *out_method, size_t out_method_len);
+int32_t  rs_shot_window_png(uint64_t hwnd, int32_t include_cursor,
+                            const uint8_t *path_utf8, size_t path_len,
+                            int32_t *out_rect, size_t out_rect_len,
+                            uint32_t *out_wh, size_t out_wh_len,
+                            int32_t *out_method, size_t out_method_len,
+                            uint8_t *out_title, size_t out_title_cap);
+int32_t  rs_wgc_run_daemon(void);
 int32_t  rs_find_window_rect(const uint8_t *query_utf8, size_t query_len,
                              int32_t *out_rect, size_t out_rect_len,
                              uint8_t *out_title, size_t out_title_cap);

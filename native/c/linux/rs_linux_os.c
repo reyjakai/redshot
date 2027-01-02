@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,9 @@
 static RsX11Api g_x11;
 static int g_x11_init = 0;
 static volatile int g_x11_err = 0;
+static char g_x11_display_override[256] = "";
+static char g_last_error[256] = "";
+static int32_t g_last_cap_method = RS_CAP_METHOD_X11;
 
 static int x11_err_handler(RsDisplay *d, void *e) {
     (void)d; (void)e;
@@ -39,6 +43,82 @@ static int x11_err_handler(RsDisplay *d, void *e) {
 
 int rs_x11_err_seen(void) { return g_x11_err; }
 void rs_x11_err_reset(void) { g_x11_err = 0; }
+
+void rs_linux_clear_last_error(void) {
+    g_last_error[0] = '\0';
+}
+
+void rs_linux_set_last_error(const char *fmt, ...) {
+    if (!fmt) {
+        g_last_error[0] = '\0';
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_last_error, sizeof(g_last_error), fmt, ap);
+    va_end(ap);
+    g_last_error[sizeof(g_last_error) - 1] = '\0';
+}
+
+int32_t rs_last_error(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0 || g_last_error[0] == '\0') return 0;
+    size_t n = strlen(g_last_error);
+    if (n > out_cap) n = out_cap;
+    memcpy(out_buf, g_last_error, n);
+    return (int32_t)n;
+}
+
+void rs_linux_set_last_method(int32_t method) {
+    g_last_cap_method = method;
+}
+
+int32_t rs_last_capture_method(void) {
+    return g_last_cap_method;
+}
+
+void rs_set_display(const uint8_t *disp_utf8, size_t disp_len) {
+    if (!disp_utf8 || disp_len == 0) {
+        g_x11_display_override[0] = '\0';
+        return;
+    }
+    size_t n = disp_len < sizeof(g_x11_display_override) - 1 ? disp_len : sizeof(g_x11_display_override) - 1;
+    memcpy(g_x11_display_override, disp_utf8, n);
+    g_x11_display_override[n] = '\0';
+}
+
+int rs_x11_has_explicit_display(void) {
+    return g_x11_display_override[0] != '\0';
+}
+
+int32_t rs_has_display_override(void) {
+    return g_x11_display_override[0] != '\0' ? 1 : 0;
+}
+
+const char *rs_x11_display_name(void) {
+    if (g_x11_display_override[0] != '\0') return g_x11_display_override;
+    const char *env = getenv("DISPLAY");
+    return (env && env[0]) ? env : NULL;
+}
+
+RsDisplay *rs_x11_open_display(void) {
+    rs_linux_clear_last_error();
+    RsX11Api *x11 = rs_x11_api();
+    if (!x11 || !x11->loaded) {
+        rs_linux_set_last_error("Failed to load libX11.so.6");
+        return NULL;
+    }
+    const char *disp = rs_x11_display_name();
+    if (!disp || !disp[0]) {
+        rs_linux_set_last_error("No X11 display configured (set DISPLAY or pass --display <name>)");
+        return NULL;
+    }
+    RsDisplay *dpy = x11->XOpenDisplay(disp);
+    if (!dpy) {
+        rs_linux_set_last_error("Failed to open X11 display '%s'", disp);
+        return NULL;
+    }
+    return dpy;
+}
 
 #define LOAD_X(sym) do { \
     *(void **)(&g_x11.sym) = dlsym(g_x11.lib, #sym); \
@@ -77,6 +157,9 @@ RsX11Api *rs_x11_api(void) {
     LOAD_X(XNextEvent);
     LOAD_X(XConnectionNumber);
     LOAD_X(XGetWindowAttributes);
+    *(void **)(&g_x11.XGetGeometry) = dlsym(g_x11.lib, "XGetGeometry");
+    *(void **)(&g_x11.XQueryTree)   = dlsym(g_x11.lib, "XQueryTree");
+    *(void **)(&g_x11.XFreePixmap)  = dlsym(g_x11.lib, "XFreePixmap");
     LOAD_X(XTranslateCoordinates);
     LOAD_X(XGetImage);
     LOAD_X(XCreateImage);
@@ -105,6 +188,33 @@ RsX11Api *rs_x11_api(void) {
     g_x11.XInitThreads();
     g_x11.XSetErrorHandler(x11_err_handler);
     g_x11.loaded = 1;
+
+    // Optional MIT-SHM (libXext.so.6)
+    g_x11.ext_lib = dlopen("libXext.so.6", RTLD_LAZY);
+    if (!g_x11.ext_lib) g_x11.ext_lib = dlopen("libXext.so", RTLD_LAZY);
+    if (g_x11.ext_lib) {
+        *(void **)(&g_x11.XShmQueryExtension) = dlsym(g_x11.ext_lib, "XShmQueryExtension");
+        *(void **)(&g_x11.XShmCreateImage)    = dlsym(g_x11.ext_lib, "XShmCreateImage");
+        *(void **)(&g_x11.XShmAttach)         = dlsym(g_x11.ext_lib, "XShmAttach");
+        *(void **)(&g_x11.XShmDetach)         = dlsym(g_x11.ext_lib, "XShmDetach");
+        *(void **)(&g_x11.XShmGetImage)       = dlsym(g_x11.ext_lib, "XShmGetImage");
+        if (g_x11.XShmQueryExtension && g_x11.XShmCreateImage &&
+            g_x11.XShmAttach && g_x11.XShmDetach && g_x11.XShmGetImage) {
+            g_x11.shm_loaded = 1;
+        }
+    }
+
+    // Optional XComposite (libXcomposite.so.1)
+    g_x11.comp_lib = dlopen("libXcomposite.so.1", RTLD_LAZY);
+    if (!g_x11.comp_lib) g_x11.comp_lib = dlopen("libXcomposite.so", RTLD_LAZY);
+    if (g_x11.comp_lib) {
+        *(void **)(&g_x11.XCompositeQueryExtension)   = dlsym(g_x11.comp_lib, "XCompositeQueryExtension");
+        *(void **)(&g_x11.XCompositeNameWindowPixmap) = dlsym(g_x11.comp_lib, "XCompositeNameWindowPixmap");
+        if (g_x11.XCompositeQueryExtension && g_x11.XCompositeNameWindowPixmap) {
+            g_x11.comp_loaded = 1;
+        }
+    }
+
     return &g_x11;
 }
 
@@ -202,7 +312,7 @@ static void *hotkey_pump_thread(void *arg) {
     (void)arg;
     RsX11Api *x11 = rs_x11_api();
     if (!x11 || !x11->loaded) return NULL;
-    RsDisplay *dpy = x11->XOpenDisplay(NULL);
+    RsDisplay *dpy = rs_x11_open_display();
     if (!dpy) return NULL;
     int scr = x11->XDefaultScreen(dpy);
     RsWindow root = x11->XRootWindow(dpy, scr);
@@ -381,15 +491,6 @@ static uint64_t mono_ms_linux(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
-int32_t rs_video_start_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h,
-                              int32_t fps, int32_t include_cursor,
-                              const uint8_t *out_path, size_t out_path_len,
-                              int32_t *out_method, size_t out_method_len) {
-    (void)hwnd;
-    if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
-    return rs_video_start(x, y, w, h, fps, include_cursor, out_path, out_path_len);
-}
-
 int32_t rs_video_start(int32_t x, int32_t y, int32_t w, int32_t h,
                        int32_t fps, int32_t include_cursor,
                        const uint8_t *out_path, size_t out_path_len) {
@@ -414,15 +515,16 @@ int32_t rs_video_start(int32_t x, int32_t y, int32_t w, int32_t h,
     }
 
     const char *wl = getenv("WAYLAND_DISPLAY");
-    const char *disp = getenv("DISPLAY");
-    int has_wl = (wl && wl[0]);
+    const char *disp = rs_x11_display_name();
+    int explicit_x11 = rs_x11_has_explicit_display();
+    int has_wl = (!explicit_x11 && wl && wl[0]);
     int has_x11 = (disp && disp[0]);
     if (!has_wl && !has_x11) {
         pthread_mutex_unlock(&g_vid_mtx);
         return 0;
     }
 
-    char geom[96], fps_s[16], size_s[48], input_s[128], cur_s[8];
+    char geom[96], fps_s[16], size_s[48], input_s[320], cur_s[8];
     snprintf(geom, sizeof(geom), "%d,%d %dx%d", x, y, ew, eh);
     snprintf(fps_s, sizeof(fps_s), "%d", use_fps);
     snprintf(size_s, sizeof(size_s), "%dx%d", ew, eh);
@@ -509,6 +611,15 @@ int32_t rs_video_start(int32_t x, int32_t y, int32_t w, int32_t h,
     g_vid_out_path[sizeof(g_vid_out_path) - 1] = '\0';
     pthread_mutex_unlock(&g_vid_mtx);
     return 1;
+}
+
+int32_t rs_video_start_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h,
+                              int32_t fps, int32_t include_cursor,
+                              const uint8_t *out_path, size_t out_path_len,
+                              int32_t *out_method, size_t out_method_len) {
+    (void)hwnd;
+    if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
+    return rs_video_start(x, y, w, h, fps, include_cursor, out_path, out_path_len);
 }
 
 int32_t rs_video_stop(uint32_t *out_stats, size_t out_stats_len) {

@@ -1,9 +1,8 @@
-// rs_wgc.c — Per-Window Capture Engine: Windows.Graphics.Capture (CreateForWindow)
-//            + Borderless Win11 Support + HDR FP16 LUT Tone-Mapping + PrintWindow Fallback
-//
-// Captures a target HWND's own DWM composition surface even when covered by other windows,
-// partly off-screen, or in the background. Uses CreateFreeThreaded + IAgileObject so it works
-// synchronously in headless CLI invocations and 60 fps recording workers with zero message pump.
+// rs_wgc.c — Unified Per-Window Capture Engine:
+//   - Windows.Graphics.Capture (CreateForWindow, borderless Win11, HDR FP16 LUT)
+//   - Dense Interior Near-Uniform Blank-Frame & Z-Order Occlusion Detection
+//   - Warm Persistent Idle-Timeout Capture Daemon (Reuses D3D11 Device, WinRT Factories & WGC Sessions)
+//   - PrintWindow (PW_RENDERFULLCONTENT + legacy WM_PRINT) Fallback for Shots & Video
 
 #include "rs_wgc.h"
 #include "rs_native.h"
@@ -21,6 +20,7 @@
 #include <windows.graphics.capture.h>
 #include <emmintrin.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -102,6 +102,22 @@ static HMODULE g_h_d3d11 = NULL;
 static PFN_D3D11CreateDevice g_fn_d3d11_create = NULL;
 static PFN_CreateDirect3D11DeviceFromDXGIDevice g_fn_create_winrt_dev = NULL;
 static SRWLOCK g_d3d_init_lock = SRWLOCK_INIT;
+static SRWLOCK g_ro_lock = SRWLOCK_INIT;
+static int     g_ro_initialized = 0;
+
+static int ensure_winrt_mta(void) {
+    if (g_ro_initialized) return 1;
+    AcquireSRWLockExclusive(&g_ro_lock);
+    if (!g_ro_initialized) {
+        HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+        if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
+            g_ro_initialized = 1;
+        }
+    }
+    int ok = g_ro_initialized;
+    ReleaseSRWLockExclusive(&g_ro_lock);
+    return ok;
+}
 
 static int ensure_d3d11_loaded(void) {
     if (g_fn_d3d11_create && g_fn_create_winrt_dev) return 1;
@@ -137,6 +153,15 @@ static void wgc_close_obj(void *obj) {
         cl->lpVtbl->Close(cl);
         cl->lpVtbl->Release(cl);
     }
+}
+
+static void wgc_wide_to_utf8(const wchar_t *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!src || !src[0]) return;
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, (int)cap, NULL, NULL);
+    if (n <= 0) dst[0] = '\0';
+    dst[cap - 1] = '\0';
 }
 
 // ============================================================================
@@ -367,7 +392,7 @@ static void convert_fp16_rows(const uint8_t *src, size_t src_pitch, uint8_t *dst
 }
 
 // ============================================================================
-// Window Bounds & DWM Invisible-Border Crop Computation
+// Window Bounds, Crop, Z-Order Occlusion & Blank-Frame Detection
 // ============================================================================
 int rs_get_window_frame_rect(HWND hwnd, RECT *out_ext, RECT *out_win) {
     if (!hwnd || !IsWindow(hwnd)) return 0;
@@ -391,8 +416,6 @@ void rs_wgc_compute_window_crop(HWND hwnd, int tex_w, int tex_h,
         int wr_h = wr.bottom - wr.top;
         int ext_w = ext.right - ext.left;
         int ext_h = ext.bottom - ext.top;
-        // If WGC texture includes Windows 10/11's invisible resize/shadow border (matches GetWindowRect),
-        // crop cleanly to DWMWA_EXTENDED_FRAME_BOUNDS. If WGC already returned extended frame bounds, keep (0,0).
         if (ext.left >= wr.left && ext.top >= wr.top &&
             ext.right <= wr.right && ext.bottom <= wr.bottom &&
             ext_w > 0 && ext_h > 0 &&
@@ -415,6 +438,196 @@ void rs_wgc_compute_window_crop(HWND hwnd, int tex_w, int tex_h,
     if (out_h)  *out_h  = h;
 }
 
+int rs_is_rect_completely_offscreen(const RECT *ext) {
+    if (!ext) return 1;
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vr <= vx || vb <= vy) return 1;
+    int ix0 = ext->left > vx ? ext->left : vx;
+    int iy0 = ext->top  > vy ? ext->top  : vy;
+    int ix1 = ext->right < vr ? ext->right : vr;
+    int iy1 = ext->bottom < vb ? ext->bottom : vb;
+    return (ix1 <= ix0 || iy1 <= iy0) ? 1 : 0;
+}
+
+int rs_is_session_locked_or_disconnected(void) {
+    HMODULE hwts = LoadLibraryW(L"wtsapi32.dll");
+    if (hwts) {
+        typedef BOOL (WINAPI *PFN_WTSQuery)(HANDLE, DWORD, int, LPWSTR *, DWORD *);
+        typedef void (WINAPI *PFN_WTSFree)(PVOID);
+        PFN_WTSQuery fn_q = (PFN_WTSQuery)GetProcAddress(hwts, "WTSQuerySessionInformationW");
+        PFN_WTSFree  fn_f = (PFN_WTSFree)GetProcAddress(hwts, "WTSFreeMemory");
+        if (fn_q && fn_f) {
+            LPWSTR buf = NULL;
+            DWORD blen = 0;
+            if (fn_q(NULL, (DWORD)-1 /* WTS_CURRENT_SESSION */, 8 /* WTSConnectState */, &buf, &blen) &&
+                buf && blen >= sizeof(int)) {
+                int st = *(const int *)buf;
+                fn_f(buf);
+                if (st == 4 /* WTSDisconnected */) {
+                    FreeLibrary(hwts);
+                    return 1;
+                }
+            }
+        }
+        FreeLibrary(hwts);
+    }
+    HDESK hdesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!hdesk) return 1;
+    CloseDesktop(hdesk);
+    return 0;
+}
+
+// Returns 1 if >5% of the window's frame area is occluded by opaque windows above it in Z-order
+// (or off the virtual desktop); returns 0 if >=95% of the window is directly visible on screen.
+int rs_is_window_covered(HWND hwnd, const RECT *ext) {
+    if (!hwnd || !ext) return 1;
+    int64_t tw = (int64_t)ext->right - ext->left;
+    int64_t th = (int64_t)ext->bottom - ext->top;
+    if (tw <= 0 || th <= 0) return 1;
+    int64_t total_area = tw * th;
+
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    RECT vis = *ext;
+    if (vis.left < vx) vis.left = vx;
+    if (vis.top < vy) vis.top = vy;
+    if (vis.right > vr) vis.right = vr;
+    if (vis.bottom > vb) vis.bottom = vb;
+    if (vis.right <= vis.left || vis.bottom <= vis.top) return 1;
+
+    HRGN rgn = CreateRectRgnIndirect(&vis);
+    if (!rgn) return 0;
+
+    for (HWND w = GetWindow(hwnd, GW_HWNDPREV); w != NULL; w = GetWindow(w, GW_HWNDPREV)) {
+        if (!IsWindowVisible(w) || IsIconic(w)) continue;
+        DWORD cl = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(w, 14 /* DWMWA_CLOAKED */, &cl, sizeof(cl))) && cl != 0) {
+            continue;
+        }
+        LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        // Skip click-through layered overlays (e.g. cursor overlays / screen HUDs)
+        if ((ex & WS_EX_LAYERED) && (ex & WS_EX_TRANSPARENT)) continue;
+        if (ex & WS_EX_LAYERED) {
+            BYTE alpha = 255;
+            DWORD flags = 0;
+            if (GetLayeredWindowAttributes(w, NULL, &alpha, &flags) &&
+                (flags & LWA_ALPHA) && alpha < 200) {
+                continue;
+            }
+        }
+        RECT wr;
+        if (!rs_get_window_frame_rect(w, &wr, NULL)) continue;
+        if ((wr.right - wr.left) < 16 || (wr.bottom - wr.top) < 16) continue;
+        if (wr.right <= vis.left || wr.left >= vis.right ||
+            wr.bottom <= vis.top || wr.top >= vis.bottom) {
+            continue;
+        }
+        HRGN oc = CreateRectRgnIndirect(&wr);
+        if (oc) {
+            int res = CombineRgn(rgn, rgn, oc, RGN_DIFF);
+            DeleteObject(oc);
+            if (res == NULLREGION) {
+                DeleteObject(rgn);
+                return 1; // 100% occluded
+            }
+        }
+    }
+
+    int64_t uncovered_area = 0;
+    DWORD sz = GetRegionData(rgn, 0, NULL);
+    if (sz > 0) {
+        RGNDATA *rd = (RGNDATA *)malloc(sz);
+        if (rd) {
+            if (GetRegionData(rgn, sz, rd) == sz) {
+                const RECT *rects = (const RECT *)rd->Buffer;
+                for (DWORD i = 0; i < rd->rdh.nCount; i++) {
+                    int64_t rw = (int64_t)rects[i].right - rects[i].left;
+                    int64_t rh = (int64_t)rects[i].bottom - rects[i].top;
+                    if (rw > 0 && rh > 0) uncovered_area += rw * rh;
+                }
+            }
+            free(rd);
+        }
+    }
+    DeleteObject(rgn);
+    return (uncovered_area * 100 < total_area * 95) ? 1 : 0;
+}
+
+static inline void read_sample_rgb(const uint8_t *data, size_t pitch, int x, int y,
+                                   int fmt_kind, const uint8_t *hdr_lut,
+                                   int *r, int *g, int *b) {
+    if (fmt_kind == RS_PNG_FMT_FP16_LUT && hdr_lut) {
+        const uint16_t *p = (const uint16_t *)(data + (size_t)y * pitch) + (size_t)x * 4;
+        *r = hdr_lut[p[0]];
+        *g = hdr_lut[p[1]];
+        *b = hdr_lut[p[2]];
+    } else if (fmt_kind == RS_PNG_FMT_BGRA8) {
+        const uint8_t *p = data + (size_t)y * pitch + (size_t)x * 4;
+        *r = p[2]; *g = p[1]; *b = p[0];
+    } else {
+        const uint8_t *p = data + (size_t)y * pitch + (size_t)x * 4;
+        *r = p[0]; *g = p[1]; *b = p[2];
+    }
+}
+
+static inline int rgb_near(int r1, int g1, int b1, int r2, int g2, int b2, int tol) {
+    return abs(r1 - r2) <= tol && abs(g1 - g2) <= tol && abs(b1 - b2) <= tol;
+}
+
+// Checks a dense 48x48 interior grid (excluding titlebar chrome & outer borders).
+// Returns 1 if >=99.5% of sampled interior pixels lie within +-6 per channel of the flat background.
+int rs_pixels_interior_is_uniform(const uint8_t *data, size_t pitch, int w, int h,
+                                  int fmt_kind, const uint8_t *hdr_lut) {
+    if (!data || w < 16 || h < 16) return 0;
+
+    int x0 = (w * 3) / 100; if (x0 < 12) x0 = 12;
+    int x1 = w - x0;
+    int y0 = (h * 6) / 100; if (y0 < 64) y0 = 64;
+    if (y0 > h / 3) y0 = h / 3;
+    int mb = (h * 3) / 100; if (mb < 8) mb = 8;
+    int y1 = h - mb;
+    if (x1 <= x0 + 8 || y1 <= y0 + 8) { x0 = 0; y0 = 0; x1 = w; y1 = h; }
+
+    // Majority of 3 interior anchor points avoids false negatives from a single cursor/caret pixel
+    int r1, g1, b1, r2, g2, b2, r3, g3, b3;
+    read_sample_rgb(data, pitch, (x0 + x1) / 2, (y0 + y1) / 2, fmt_kind, hdr_lut, &r1, &g1, &b1);
+    read_sample_rgb(data, pitch, x0 + (x1 - x0) / 4, y0 + (y1 - y0) / 4, fmt_kind, hdr_lut, &r2, &g2, &b2);
+    read_sample_rgb(data, pitch, x0 + (3 * (x1 - x0)) / 4, y0 + (3 * (y1 - y0)) / 4, fmt_kind, hdr_lut, &r3, &g3, &b3);
+
+    int ref_r, ref_g, ref_b;
+    if (rgb_near(r1, g1, b1, r2, g2, b2, 6) || rgb_near(r1, g1, b1, r3, g3, b3, 6)) {
+        ref_r = r1; ref_g = g1; ref_b = b1;
+    } else if (rgb_near(r2, g2, b2, r3, g3, b3, 6)) {
+        ref_r = r2; ref_g = g2; ref_b = b2;
+    } else {
+        return 0; // All 3 anchors differ -> clearly non-uniform!
+    }
+
+    int sx = (x1 - x0) / 48; if (sx < 1) sx = 1;
+    int sy = (y1 - y0) / 48; if (sy < 1) sy = 1;
+    int nx = (x1 - x0 + sx - 1) / sx;
+    int ny = (y1 - y0 + sy - 1) / sy;
+    int max_distinct = (nx * ny) / 200; // <= 0.5% distinct pixels -> near-uniform blank
+
+    int distinct = 0;
+    for (int y = y0; y < y1; y += sy) {
+        for (int x = x0; x < x1; x += sx) {
+            int pr, pg, pb;
+            read_sample_rgb(data, pitch, x, y, fmt_kind, hdr_lut, &pr, &pg, &pb);
+            if (!rgb_near(pr, pg, pb, ref_r, ref_g, ref_b, 6)) {
+                distinct++;
+                if (distinct > max_distinct) return 0; // Early exit (< 2us on real windows!)
+            }
+        }
+    }
+    return 1;
+}
+
 // ============================================================================
 // Agile COM Event Handlers for FrameArrived and Item.Closed (Race-Free!)
 // ============================================================================
@@ -422,7 +635,7 @@ typedef struct {
     const __FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectableVtbl *lpVtbl;
     volatile LONG ref_count;
     volatile LONG active;
-    HANDLE        h_event; // Owned duplicated handle; closed only when ref_count reaches 0
+    HANDLE        h_event;
 } WgcFrameHandler;
 
 static HRESULT STDMETHODCALLTYPE wgc_fh_qi(
@@ -470,10 +683,7 @@ static HRESULT STDMETHODCALLTYPE wgc_fh_invoke(
 }
 
 static const __FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectableVtbl g_fh_vtbl = {
-    wgc_fh_qi,
-    wgc_fh_addref,
-    wgc_fh_release,
-    wgc_fh_invoke
+    wgc_fh_qi, wgc_fh_addref, wgc_fh_release, wgc_fh_invoke
 };
 
 static WgcFrameHandler *wgc_fh_create(HANDLE src_event) {
@@ -543,10 +753,7 @@ static HRESULT STDMETHODCALLTYPE wgc_ch_invoke(
 }
 
 static const __FITypedEventHandler_2_Windows__CGraphics__CCapture__CGraphicsCaptureItem_IInspectableVtbl g_ch_vtbl = {
-    wgc_ch_qi,
-    wgc_ch_addref,
-    wgc_ch_release,
-    wgc_ch_invoke
+    wgc_ch_qi, wgc_ch_addref, wgc_ch_release, wgc_ch_invoke
 };
 
 static WgcClosedHandler *wgc_ch_create(HANDLE src_event) {
@@ -565,11 +772,12 @@ static WgcClosedHandler *wgc_ch_create(HANDLE src_event) {
 }
 
 // ============================================================================
-// Persistent Free-Threaded WGC Session
+// Persistent Free-Threaded WGC Session (Supports Own OR Borrowed Shared Device)
 // ============================================================================
 struct RsWgcSession {
     HWND     hwnd;
-    int      did_ro;
+    int      owns_device;
+    int      borderless_ok;
     int      is_hdr;
     int      max_buffers;
     int      pool_w;
@@ -605,6 +813,12 @@ void rs_wgc_session_close(RsWgcSession *s) {
     if (s->fh) InterlockedExchange(&s->fh->active, 0);
     if (s->ch) InterlockedExchange(&s->ch->active, 0);
 
+    // Stop the capture session FIRST so no new FrameArrived callbacks are dispatched
+    if (s->session) {
+        wgc_close_obj(s->session);
+        s->session->lpVtbl->Release(s->session);
+        s->session = NULL;
+    }
     if (s->pool && s->fh_registered) {
         s->pool->lpVtbl->remove_FrameArrived(s->pool, s->fh_token);
         s->fh_registered = 0;
@@ -612,12 +826,6 @@ void rs_wgc_session_close(RsWgcSession *s) {
     if (s->item && s->ch_registered) {
         s->item->lpVtbl->remove_Closed(s->item, s->ch_token);
         s->ch_registered = 0;
-    }
-
-    if (s->session) {
-        wgc_close_obj(s->session);
-        s->session->lpVtbl->Release(s->session);
-        s->session = NULL;
     }
     if (s->pool) {
         wgc_close_obj(s->pool);
@@ -628,14 +836,21 @@ void rs_wgc_session_close(RsWgcSession *s) {
         s->item->lpVtbl->Release(s->item);
         s->item = NULL;
     }
-    if (s->winrt_dev) {
-        wgc_close_obj(s->winrt_dev);
-        s->winrt_dev->lpVtbl->Release(s->winrt_dev);
-        s->winrt_dev = NULL;
-    }
     if (s->stg) { s->stg->lpVtbl->Release(s->stg); s->stg = NULL; }
-    if (s->ctx) { s->ctx->lpVtbl->Release(s->ctx); s->ctx = NULL; }
-    if (s->dev) { s->dev->lpVtbl->Release(s->dev); s->dev = NULL; }
+
+    if (s->owns_device) {
+        if (s->winrt_dev) {
+            wgc_close_obj(s->winrt_dev);
+            s->winrt_dev->lpVtbl->Release(s->winrt_dev);
+        }
+        if (s->ctx) s->ctx->lpVtbl->Release(s->ctx);
+        if (s->dev) s->dev->lpVtbl->Release(s->dev);
+    } else {
+        if (s->winrt_dev) s->winrt_dev->lpVtbl->Release(s->winrt_dev);
+        if (s->ctx) s->ctx->lpVtbl->Release(s->ctx);
+        if (s->dev) s->dev->lpVtbl->Release(s->dev);
+    }
+    s->winrt_dev = NULL; s->ctx = NULL; s->dev = NULL;
 
     if (s->fh) {
         s->fh->lpVtbl->Release((__FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectable *)s->fh);
@@ -648,7 +863,7 @@ void rs_wgc_session_close(RsWgcSession *s) {
     if (s->h_frame_ev)  { CloseHandle(s->h_frame_ev);  s->h_frame_ev = NULL; }
     if (s->h_closed_ev) { CloseHandle(s->h_closed_ev); s->h_closed_ev = NULL; }
 
-    if (s->did_ro) RoUninitialize();
+    // Keep process WinRT MTA alive (avoids intermittent 0xC0000005 while DWM callbacks drain)
     free(s);
 }
 
@@ -656,6 +871,7 @@ typedef struct {
     ID3D11Device        *dev;
     ID3D11DeviceContext *ctx;
     int                  prefer_warp;
+    int                  strict_driver;
     int                  ok;
 } WgcDevInitArgs;
 
@@ -669,7 +885,7 @@ static DWORD WINAPI wgc_dev_init_thread(LPVOID arg) {
 
     HRESULT hr = g_fn_d3d11_create(NULL, first, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                    fls, 2, D3D11_SDK_VERSION, &a->dev, NULL, &a->ctx);
-    if (FAILED(hr) || !a->dev || !a->ctx) {
+    if ((FAILED(hr) || !a->dev || !a->ctx) && !a->strict_driver) {
         hr = g_fn_d3d11_create(NULL, second, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                fls, 2, D3D11_SDK_VERSION, &a->dev, NULL, &a->ctx);
     }
@@ -684,180 +900,19 @@ static DWORD WINAPI wgc_dev_init_thread(LPVOID arg) {
     return 0;
 }
 
-int rs_wgc_session_open(RsWgcSession **out_sess, HWND hwnd, int include_cursor,
-                        int max_buffers, int prefer_warp, int *out_w, int *out_h, int *out_is_hdr) {
-    if (!out_sess || !hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return 0;
-    *out_sess = NULL;
-
-    RsWgcSession *s = (RsWgcSession *)calloc(1, sizeof(RsWgcSession));
-    if (!s) return 0;
-    s->hwnd = hwnd;
-    s->max_buffers = (max_buffers >= 1 && max_buffers <= 4) ? max_buffers : 2;
-
-    // Initialize WinRT apartment FIRST on calling thread so process MTA is guaranteed ready
-    HRESULT hr_ro = RoInitialize(RO_INIT_MULTITHREADED);
-    if (SUCCEEDED(hr_ro)) {
-        s->did_ro = 1;
-    } else if (hr_ro != RPC_E_CHANGED_MODE) {
-        free(s);
-        return 0;
-    }
-
-    // Kick off pure-D3D11 device creation in parallel with WinRT factory + CreateForWindow (~10-12ms savings!)
-    WgcDevInitArgs dargs;
-    ZeroMemory(&dargs, sizeof(dargs));
-    dargs.prefer_warp = prefer_warp;
-    HANDLE h_dev_thread = CreateThread(NULL, 0, wgc_dev_init_thread, &dargs, 0, NULL);
-    if (!h_dev_thread) {
-        wgc_dev_init_thread(&dargs);
-    }
-
-    // 0.03 ms HDR check via QueryDisplayConfig (avoids 13ms DXGI adapter enum!)
-    HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    float sdr_scale = 3.0f;
-    s->is_hdr = rs_hdr_query_monitor(hmon, &sdr_scale);
-    if (s->is_hdr) {
-        s->pixel_fmt = DirectXPixelFormat_R16G16B16A16Float;
-        s->hdr_lut = rs_hdr_get_fp16_lut(sdr_scale);
-    } else {
-        s->pixel_fmt = DirectXPixelFormat_B8G8R8A8UIntNormalized;
-    }
-
-    // Create GraphicsCaptureItem for target HWND + fetch FramePool factory concurrently with D3D11 init
-    HSTRING hs_item = wgc_make_hs(L"Windows.Graphics.Capture.GraphicsCaptureItem");
-    RsIGraphicsCaptureItemInterop *interop = NULL;
-    HRESULT hr = RoGetActivationFactory(hs_item, &WGC_IID_IGraphicsCaptureItemInterop, (void **)&interop);
-    WindowsDeleteString(hs_item);
-    if (SUCCEEDED(hr) && interop) {
-        hr = interop->lpVtbl->CreateForWindow(interop, hwnd, &WGC_IID_IGraphicsCaptureItem, (void **)&s->item);
-        interop->lpVtbl->Release(interop);
-    }
-
-    struct __x_ABI_CWindows_CGraphics_CSizeInt32 isz = { 0, 0 };
-    if (SUCCEEDED(hr) && s->item) {
-        hr = s->item->lpVtbl->get_Size(s->item, &isz);
-    }
-
-    __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePoolStatics2 *pool_stat2 = NULL;
-    if (SUCCEEDED(hr) && s->item && isz.Width > 0 && isz.Height > 0) {
-        HSTRING hs_pool = wgc_make_hs(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool");
-        hr = RoGetActivationFactory(hs_pool, &WGC_IID_IDirect3D11CaptureFramePoolStatics2, (void **)&pool_stat2);
-        WindowsDeleteString(hs_pool);
-    }
-
-    // Join parallel D3D11 device init thread and wrap into WinRT IDirect3DDevice on the initialized thread
-    if (h_dev_thread) {
-        WaitForSingleObject(h_dev_thread, INFINITE);
-        CloseHandle(h_dev_thread);
-    }
-    s->dev = dargs.dev;
-    s->ctx = dargs.ctx;
-
-    if (dargs.ok && SUCCEEDED(hr) && s->item && pool_stat2 && isz.Width > 0 && isz.Height > 0) {
-        IDXGIDevice *dxgi_dev = NULL;
-        if (SUCCEEDED(s->dev->lpVtbl->QueryInterface(s->dev, &WGC_IID_IDXGIDevice, (void **)&dxgi_dev)) && dxgi_dev) {
-            IInspectable *insp = NULL;
-            if (SUCCEEDED(g_fn_create_winrt_dev(dxgi_dev, &insp)) && insp) {
-                insp->lpVtbl->QueryInterface(insp, &WGC_IID_IDirect3DDevice, (void **)&s->winrt_dev);
-                insp->lpVtbl->Release(insp);
-            }
-            dxgi_dev->lpVtbl->Release(dxgi_dev);
+static __x_ABI_CWindows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDevice *wgc_wrap_winrt_dev(ID3D11Device *dev) {
+    if (!dev || !g_fn_create_winrt_dev) return NULL;
+    IDXGIDevice *dxgi_dev = NULL;
+    __x_ABI_CWindows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDevice *out = NULL;
+    if (SUCCEEDED(dev->lpVtbl->QueryInterface(dev, &WGC_IID_IDXGIDevice, (void **)&dxgi_dev)) && dxgi_dev) {
+        IInspectable *insp = NULL;
+        if (SUCCEEDED(g_fn_create_winrt_dev(dxgi_dev, &insp)) && insp) {
+            insp->lpVtbl->QueryInterface(insp, &WGC_IID_IDirect3DDevice, (void **)&out);
+            insp->lpVtbl->Release(insp);
         }
+        dxgi_dev->lpVtbl->Release(dxgi_dev);
     }
-
-    if (!s->winrt_dev || FAILED(hr) || !s->item || !pool_stat2 || isz.Width <= 0 || isz.Height <= 0) {
-        if (pool_stat2) pool_stat2->lpVtbl->Release(pool_stat2);
-        rs_wgc_session_close(s);
-        return 0;
-    }
-
-    s->pool_w = isz.Width;
-    s->pool_h = isz.Height;
-
-    hr = pool_stat2->lpVtbl->CreateFreeThreaded(pool_stat2, s->winrt_dev, s->pixel_fmt,
-                                                s->max_buffers, isz, &s->pool);
-    if ((FAILED(hr) || !s->pool) && s->is_hdr) {
-        // Some older drivers/OS builds may reject FP16 WGC pools; fall back cleanly to BGRA8
-        s->is_hdr = 0;
-        s->pixel_fmt = DirectXPixelFormat_B8G8R8A8UIntNormalized;
-        hr = pool_stat2->lpVtbl->CreateFreeThreaded(pool_stat2, s->winrt_dev, s->pixel_fmt,
-                                                    s->max_buffers, isz, &s->pool);
-    }
-    pool_stat2->lpVtbl->Release(pool_stat2);
-    if (FAILED(hr) || !s->pool) {
-        rs_wgc_session_close(s);
-        return 0;
-    }
-
-    s->h_frame_ev = CreateEventW(NULL, FALSE, FALSE, NULL); // auto-reset
-    if (!s->h_frame_ev) {
-        rs_wgc_session_close(s);
-        return 0;
-    }
-
-    s->fh = wgc_fh_create(s->h_frame_ev);
-    if (!s->fh) {
-        rs_wgc_session_close(s);
-        return 0;
-    }
-
-    hr = s->pool->lpVtbl->add_FrameArrived(
-        s->pool,
-        (__FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectable *)s->fh,
-        &s->fh_token);
-    if (FAILED(hr)) {
-        rs_wgc_session_close(s);
-        return 0;
-    }
-    s->fh_registered = 1;
-
-    // Register Item.Closed handler for streaming video sessions (max_buffers > 1)
-    if (s->max_buffers > 1) {
-        s->h_closed_ev = CreateEventW(NULL, TRUE, FALSE, NULL); // manual-reset
-        if (s->h_closed_ev) {
-            s->ch = wgc_ch_create(s->h_closed_ev);
-            if (s->ch && SUCCEEDED(s->item->lpVtbl->add_Closed(
-                    s->item,
-                    (__FITypedEventHandler_2_Windows__CGraphics__CCapture__CGraphicsCaptureItem_IInspectable *)s->ch,
-                    &s->ch_token))) {
-                s->ch_registered = 1;
-            }
-        }
-    }
-
-    hr = s->pool->lpVtbl->CreateCaptureSession(s->pool, s->item, &s->session);
-    if (FAILED(hr) || !s->session) {
-        rs_wgc_session_close(s);
-        return 0;
-    }
-
-    // Match --cursor setting via IGraphicsCaptureSession2
-    __x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession2 *sess2 = NULL;
-    if (SUCCEEDED(s->session->lpVtbl->QueryInterface(s->session, &WGC_IID_IGraphicsCaptureSession2, (void **)&sess2)) && sess2) {
-        sess2->lpVtbl->put_IsCursorCaptureEnabled(sess2, include_cursor ? 1 : 0);
-        sess2->lpVtbl->Release(sess2);
-    }
-
-    // Disable yellow capture border on Windows 11+ if the OS allows (ignore failure on older OS)
-    __x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession3 *sess3 = NULL;
-    if (SUCCEEDED(s->session->lpVtbl->QueryInterface(s->session, &WGC_IID_IGraphicsCaptureSession3, (void **)&sess3)) && sess3) {
-        sess3->lpVtbl->put_IsBorderRequired(sess3, 0);
-        sess3->lpVtbl->Release(sess3);
-    }
-
-    hr = s->session->lpVtbl->StartCapture(s->session);
-    if (FAILED(hr)) {
-        rs_wgc_session_close(s);
-        return 0;
-    }
-
-    int cw = isz.Width, ch = isz.Height;
-    rs_wgc_compute_window_crop(hwnd, isz.Width, isz.Height, NULL, NULL, &cw, &ch);
-    if (out_w) *out_w = cw;
-    if (out_h) *out_h = ch;
-    if (out_is_hdr) *out_is_hdr = s->is_hdr;
-    *out_sess = s;
-    return 1;
+    return out;
 }
 
 static int wgc_ensure_staging(RsWgcSession *s, UINT w, UINT h, DXGI_FORMAT fmt) {
@@ -882,9 +937,213 @@ static int wgc_ensure_staging(RsWgcSession *s, UINT w, UINT h, DXGI_FORMAT fmt) 
     return 1;
 }
 
-static int wgc_wait_and_pop_latest_frame(RsWgcSession *s, uint32_t timeout_ms,
-                                         __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame **out_frame) {
+static int wgc_finish_session_start(RsWgcSession *s,
+                                    __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePoolStatics2 *pool_stat2,
+                                    struct __x_ABI_CWindows_CGraphics_CSizeInt32 isz,
+                                    int include_cursor, int watch_closed,
+                                    int *out_w, int *out_h, int *out_is_hdr) {
+    s->pool_w = isz.Width;
+    s->pool_h = isz.Height;
+
+    HRESULT hr = pool_stat2->lpVtbl->CreateFreeThreaded(pool_stat2, s->winrt_dev, s->pixel_fmt,
+                                                        s->max_buffers, isz, &s->pool);
+    if ((FAILED(hr) || !s->pool) && s->is_hdr) {
+        s->is_hdr = 0;
+        s->pixel_fmt = DirectXPixelFormat_B8G8R8A8UIntNormalized;
+        hr = pool_stat2->lpVtbl->CreateFreeThreaded(pool_stat2, s->winrt_dev, s->pixel_fmt,
+                                                    s->max_buffers, isz, &s->pool);
+    }
+    if (FAILED(hr) || !s->pool) return 0;
+
+    s->h_frame_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!s->h_frame_ev) return 0;
+    s->fh = wgc_fh_create(s->h_frame_ev);
+    if (!s->fh) return 0;
+
+    hr = s->pool->lpVtbl->add_FrameArrived(
+        s->pool,
+        (__FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectable *)s->fh,
+        &s->fh_token);
+    if (FAILED(hr)) return 0;
+    s->fh_registered = 1;
+
+    if (watch_closed) {
+        s->h_closed_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (s->h_closed_ev) {
+            s->ch = wgc_ch_create(s->h_closed_ev);
+            if (s->ch && SUCCEEDED(s->item->lpVtbl->add_Closed(
+                    s->item,
+                    (__FITypedEventHandler_2_Windows__CGraphics__CCapture__CGraphicsCaptureItem_IInspectable *)s->ch,
+                    &s->ch_token))) {
+                s->ch_registered = 1;
+            }
+        }
+    }
+
+    hr = s->pool->lpVtbl->CreateCaptureSession(s->pool, s->item, &s->session);
+    if (FAILED(hr) || !s->session) return 0;
+
+    __x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession2 *sess2 = NULL;
+    if (SUCCEEDED(s->session->lpVtbl->QueryInterface(s->session, &WGC_IID_IGraphicsCaptureSession2, (void **)&sess2)) && sess2) {
+        sess2->lpVtbl->put_IsCursorCaptureEnabled(sess2, include_cursor ? 1 : 0);
+        sess2->lpVtbl->Release(sess2);
+    }
+
+    s->borderless_ok = 0;
+    __x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession3 *sess3 = NULL;
+    if (SUCCEEDED(s->session->lpVtbl->QueryInterface(s->session, &WGC_IID_IGraphicsCaptureSession3, (void **)&sess3)) && sess3) {
+        if (SUCCEEDED(sess3->lpVtbl->put_IsBorderRequired(sess3, 0))) {
+            s->borderless_ok = 1;
+        }
+        sess3->lpVtbl->Release(sess3);
+    }
+
+    hr = s->session->lpVtbl->StartCapture(s->session);
+    if (FAILED(hr)) return 0;
+
+    int cw = isz.Width, ch = isz.Height;
+    rs_wgc_compute_window_crop(s->hwnd, isz.Width, isz.Height, NULL, NULL, &cw, &ch);
+    if (out_w) *out_w = cw;
+    if (out_h) *out_h = ch;
+    if (out_is_hdr) *out_is_hdr = s->is_hdr;
+    return 1;
+}
+
+int rs_wgc_session_open(RsWgcSession **out_sess, HWND hwnd, int include_cursor,
+                        int max_buffers, int prefer_warp, int *out_w, int *out_h, int *out_is_hdr) {
+    if (!out_sess || !hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) return 0;
+    *out_sess = NULL;
+
+    RsWgcSession *s = (RsWgcSession *)calloc(1, sizeof(RsWgcSession));
+    if (!s) return 0;
+    s->hwnd = hwnd;
+    s->owns_device = 1;
+    s->max_buffers = (max_buffers >= 1 && max_buffers <= 4) ? max_buffers : 2;
+
+    if (!ensure_winrt_mta()) {
+        free(s);
+        return 0;
+    }
+
+    // Parallel D3D11 init alongside WinRT factory lookup + CreateForWindow
+    WgcDevInitArgs dargs;
+    ZeroMemory(&dargs, sizeof(dargs));
+    dargs.prefer_warp = prefer_warp;
+    HANDLE h_dev_thread = CreateThread(NULL, 0, wgc_dev_init_thread, &dargs, 0, NULL);
+    if (!h_dev_thread) {
+        wgc_dev_init_thread(&dargs);
+    }
+
+    HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    float sdr_scale = 3.0f;
+    s->is_hdr = rs_hdr_query_monitor(hmon, &sdr_scale);
+    if (s->is_hdr) {
+        s->pixel_fmt = DirectXPixelFormat_R16G16B16A16Float;
+        s->hdr_lut = rs_hdr_get_fp16_lut(sdr_scale);
+    } else {
+        s->pixel_fmt = DirectXPixelFormat_B8G8R8A8UIntNormalized;
+    }
+
+    HSTRING hs_item = wgc_make_hs(L"Windows.Graphics.Capture.GraphicsCaptureItem");
+    RsIGraphicsCaptureItemInterop *interop = NULL;
+    HRESULT hr = RoGetActivationFactory(hs_item, &WGC_IID_IGraphicsCaptureItemInterop, (void **)&interop);
+    WindowsDeleteString(hs_item);
+    if (SUCCEEDED(hr) && interop) {
+        hr = interop->lpVtbl->CreateForWindow(interop, hwnd, &WGC_IID_IGraphicsCaptureItem, (void **)&s->item);
+        interop->lpVtbl->Release(interop);
+    }
+
+    struct __x_ABI_CWindows_CGraphics_CSizeInt32 isz = { 0, 0 };
+    if (SUCCEEDED(hr) && s->item) {
+        hr = s->item->lpVtbl->get_Size(s->item, &isz);
+    }
+
+    __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePoolStatics2 *pool_stat2 = NULL;
+    if (SUCCEEDED(hr) && s->item && isz.Width > 0 && isz.Height > 0) {
+        HSTRING hs_pool = wgc_make_hs(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool");
+        hr = RoGetActivationFactory(hs_pool, &WGC_IID_IDirect3D11CaptureFramePoolStatics2, (void **)&pool_stat2);
+        WindowsDeleteString(hs_pool);
+    }
+
+    if (h_dev_thread) {
+        WaitForSingleObject(h_dev_thread, INFINITE);
+        CloseHandle(h_dev_thread);
+    }
+    s->dev = dargs.dev;
+    s->ctx = dargs.ctx;
+
+    if (dargs.ok && SUCCEEDED(hr) && s->item && pool_stat2 && isz.Width > 0 && isz.Height > 0) {
+        s->winrt_dev = wgc_wrap_winrt_dev(s->dev);
+    }
+
+    int ok = 0;
+    if (s->winrt_dev && SUCCEEDED(hr) && s->item && pool_stat2 && isz.Width > 0 && isz.Height > 0) {
+        ok = wgc_finish_session_start(s, pool_stat2, isz, include_cursor, s->max_buffers > 1,
+                                      out_w, out_h, out_is_hdr);
+    }
+    if (pool_stat2) pool_stat2->lpVtbl->Release(pool_stat2);
+    if (!ok) {
+        rs_wgc_session_close(s);
+        return 0;
+    }
+
+    *out_sess = s;
+    return 1;
+}
+
+static int wgc_session_open_shared(
+    RsWgcSession **out_sess, HWND hwnd, int include_cursor, int max_buffers,
+    ID3D11Device *shared_dev, ID3D11DeviceContext *shared_ctx,
+    __x_ABI_CWindows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDevice *shared_winrt_dev,
+    RsIGraphicsCaptureItemInterop *shared_interop,
+    __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePoolStatics2 *shared_pool_stat2,
+    int *out_w, int *out_h, int *out_is_hdr) {
+    if (!out_sess || !hwnd || !IsWindow(hwnd) || IsIconic(hwnd) ||
+        !shared_dev || !shared_ctx || !shared_winrt_dev || !shared_interop || !shared_pool_stat2) {
+        return 0;
+    }
+    *out_sess = NULL;
+
+    RsWgcSession *s = (RsWgcSession *)calloc(1, sizeof(RsWgcSession));
+    if (!s) return 0;
+    s->hwnd = hwnd;
+    s->owns_device = 0;
+    s->max_buffers = (max_buffers >= 1 && max_buffers <= 4) ? max_buffers : 2;
+    s->dev = shared_dev; s->dev->lpVtbl->AddRef(s->dev);
+    s->ctx = shared_ctx; s->ctx->lpVtbl->AddRef(s->ctx);
+    s->winrt_dev = shared_winrt_dev; s->winrt_dev->lpVtbl->AddRef(s->winrt_dev);
+
+    HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    float sdr_scale = 3.0f;
+    s->is_hdr = rs_hdr_query_monitor(hmon, &sdr_scale);
+    if (s->is_hdr) {
+        s->pixel_fmt = DirectXPixelFormat_R16G16B16A16Float;
+        s->hdr_lut = rs_hdr_get_fp16_lut(sdr_scale);
+    } else {
+        s->pixel_fmt = DirectXPixelFormat_B8G8R8A8UIntNormalized;
+    }
+
+    HRESULT hr = shared_interop->lpVtbl->CreateForWindow(shared_interop, hwnd,
+                                                         &WGC_IID_IGraphicsCaptureItem, (void **)&s->item);
+    struct __x_ABI_CWindows_CGraphics_CSizeInt32 isz = { 0, 0 };
+    if (SUCCEEDED(hr) && s->item) {
+        hr = s->item->lpVtbl->get_Size(s->item, &isz);
+    }
+    if (FAILED(hr) || !s->item || isz.Width <= 0 || isz.Height <= 0 ||
+        !wgc_finish_session_start(s, shared_pool_stat2, isz, include_cursor, 1, out_w, out_h, out_is_hdr)) {
+        rs_wgc_session_close(s);
+        return 0;
+    }
+    *out_sess = s;
+    return 1;
+}
+
+static int wgc_wait_and_pop_latest_frame_ex(
+    RsWgcSession *s, uint32_t timeout_ms,
+    __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame **out_frame,
+    int *out_popped_count) {
     *out_frame = NULL;
+    if (out_popped_count) *out_popped_count = 0;
     if ((s->h_closed_ev && WaitForSingleObject(s->h_closed_ev, 0) == WAIT_OBJECT_0) ||
         !IsWindow(s->hwnd) || IsIconic(s->hwnd)) {
         return -1;
@@ -916,31 +1175,29 @@ static int wgc_wait_and_pop_latest_frame(RsWgcSession *s, uint32_t timeout_ms,
         }
     }
 
-    // Drain any queued older frames so we always keep the freshest frame and keep the pool responsive
+    int count = 1;
     for (;;) {
         __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame *next = NULL;
         if (FAILED(s->pool->lpVtbl->TryGetNextFrame(s->pool, &next)) || !next) break;
         wgc_close_obj(frame);
         frame->lpVtbl->Release(frame);
         frame = next;
+        count++;
     }
 
+    if (out_popped_count) *out_popped_count = count;
     *out_frame = frame;
     return 1;
 }
 
-int rs_wgc_session_grab_bgra(RsWgcSession *s, uint8_t *dst_bgra, int dst_w, int dst_h, uint32_t timeout_ms) {
-    if (!s || !dst_bgra || dst_w <= 0 || dst_h <= 0) return -1;
-
-    __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame *frame = NULL;
-    int pop = wgc_wait_and_pop_latest_frame(s, timeout_ms, &frame);
-    if (pop <= 0) return pop;
-
+static int wgc_copy_frame_to_staging(RsWgcSession *s,
+                                     __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame *frame,
+                                     uint32_t *out_w, uint32_t *out_h, DXGI_FORMAT *out_fmt) {
     struct __x_ABI_CWindows_CGraphics_CSizeInt32 csz = { 0, 0 };
     frame->lpVtbl->get_ContentSize(frame, &csz);
 
+    int ok = 0;
     __x_ABI_CWindows_CGraphics_CDirectX_CDirect3D11_CIDirect3DSurface *surf = NULL;
-    int result = -1;
     if (SUCCEEDED(frame->lpVtbl->get_Surface(frame, &surf)) && surf) {
         RsIDirect3DDxgiInterfaceAccess *access = NULL;
         if (SUCCEEDED(surf->lpVtbl->QueryInterface(surf, &WGC_IID_IDirect3DDxgiInterfaceAccess, (void **)&access)) && access) {
@@ -954,54 +1211,24 @@ int rs_wgc_session_grab_bgra(RsWgcSession *s, uint8_t *dst_bgra, int dst_w, int 
                 int cx = 0, cy = 0, cw = eff_w, ch = eff_h;
                 rs_wgc_compute_window_crop(s->hwnd, eff_w, eff_h, &cx, &cy, &cw, &ch);
 
-                int copy_w = (cw < dst_w) ? cw : dst_w;
-                int copy_h = (ch < dst_h) ? ch : dst_h;
-                if (copy_w > 0 && copy_h > 0 && wgc_ensure_staging(s, (UINT)copy_w, (UINT)copy_h, td.Format)) {
+                if (cw > 0 && ch > 0 &&
+                    (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                     td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                     td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+                    wgc_ensure_staging(s, (UINT)cw, (UINT)ch, td.Format)) {
                     D3D11_BOX box;
                     box.left = (UINT)cx;
                     box.top = (UINT)cy;
                     box.front = 0;
-                    box.right = (UINT)(cx + copy_w);
-                    box.bottom = (UINT)(cy + copy_h);
+                    box.right = (UINT)(cx + cw);
+                    box.bottom = (UINT)(cy + ch);
                     box.back = 1;
                     s->ctx->lpVtbl->CopySubresourceRegion(
                         s->ctx, (ID3D11Resource *)s->stg, 0, 0, 0, 0, (ID3D11Resource *)tex, 0, &box);
-
-                    D3D11_MAPPED_SUBRESOURCE map;
-                    if (SUCCEEDED(s->ctx->lpVtbl->Map(s->ctx, (ID3D11Resource *)s->stg, 0, D3D11_MAP_READ, 0, &map))) {
-                        if (copy_w < dst_w || copy_h < dst_h) {
-                            memset(dst_bgra, 0, (size_t)dst_w * (size_t)dst_h * 4);
-                        }
-                        size_t dst_stride = (size_t)dst_w * 4;
-                        size_t row_bytes = (size_t)copy_w * 4;
-                        if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM || td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
-                            if (copy_w == dst_w && (size_t)map.RowPitch == dst_stride) {
-                                memcpy(dst_bgra, map.pData, dst_stride * (size_t)copy_h);
-                            } else {
-                                for (int y = 0; y < copy_h; y++) {
-                                    memcpy(dst_bgra + (size_t)y * dst_stride,
-                                           (const uint8_t *)map.pData + (size_t)y * (size_t)map.RowPitch,
-                                           row_bytes);
-                                }
-                            }
-                            result = 1;
-                        } else if (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-                            const uint8_t *lut = s->hdr_lut ? s->hdr_lut : rs_hdr_get_fp16_lut(3.0f);
-                            for (int y = 0; y < copy_h; y++) {
-                                const uint16_t *sr = (const uint16_t *)((const uint8_t *)map.pData + (size_t)y * (size_t)map.RowPitch);
-                                uint8_t *dr = dst_bgra + (size_t)y * dst_stride;
-                                for (int x = 0; x < copy_w; x++) {
-                                    const uint16_t *hp = sr + (size_t)x * 4;
-                                    dr[x * 4 + 2] = lut[hp[0]];
-                                    dr[x * 4 + 1] = lut[hp[1]];
-                                    dr[x * 4 + 0] = lut[hp[2]];
-                                    dr[x * 4 + 3] = 255;
-                                }
-                            }
-                            result = 1;
-                        }
-                        s->ctx->lpVtbl->Unmap(s->ctx, (ID3D11Resource *)s->stg, 0);
-                    }
+                    if (out_w) *out_w = (uint32_t)cw;
+                    if (out_h) *out_h = (uint32_t)ch;
+                    if (out_fmt) *out_fmt = td.Format;
+                    ok = 1;
                 }
                 tex->lpVtbl->Release(tex);
             }
@@ -1010,21 +1237,72 @@ int rs_wgc_session_grab_bgra(RsWgcSession *s, uint8_t *dst_bgra, int dst_w, int 
         surf->lpVtbl->Release(surf);
     }
 
-    wgc_close_obj(frame);
-    frame->lpVtbl->Release(frame);
-
-    // Handle live window resize cleanly
     if (csz.Width > 0 && csz.Height > 0 && (csz.Width != s->pool_w || csz.Height != s->pool_h)) {
         if (SUCCEEDED(s->pool->lpVtbl->Recreate(s->pool, s->winrt_dev, s->pixel_fmt, s->max_buffers, csz))) {
             s->pool_w = csz.Width;
             s->pool_h = csz.Height;
         }
     }
+    return ok;
+}
+
+int rs_wgc_session_grab_bgra(RsWgcSession *s, uint8_t *dst_bgra, int dst_w, int dst_h, uint32_t timeout_ms) {
+    if (!s || !dst_bgra || dst_w <= 0 || dst_h <= 0) return -1;
+
+    __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame *frame = NULL;
+    int pop = wgc_wait_and_pop_latest_frame_ex(s, timeout_ms, &frame, NULL);
+    if (pop <= 0) return pop;
+
+    uint32_t cw = 0, ch = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    int copied = wgc_copy_frame_to_staging(s, frame, &cw, &ch, &fmt);
+    wgc_close_obj(frame);
+    frame->lpVtbl->Release(frame);
+    if (!copied) return -1;
+
+    int result = -1;
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (SUCCEEDED(s->ctx->lpVtbl->Map(s->ctx, (ID3D11Resource *)s->stg, 0, D3D11_MAP_READ, 0, &map))) {
+        int copy_w = ((int)cw < dst_w) ? (int)cw : dst_w;
+        int copy_h = ((int)ch < dst_h) ? (int)ch : dst_h;
+        if (copy_w < dst_w || copy_h < dst_h) {
+            memset(dst_bgra, 0, (size_t)dst_w * (size_t)dst_h * 4);
+        }
+        size_t dst_stride = (size_t)dst_w * 4;
+        size_t row_bytes = (size_t)copy_w * 4;
+        if (fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+            if (copy_w == dst_w && (size_t)map.RowPitch == dst_stride) {
+                memcpy(dst_bgra, map.pData, dst_stride * (size_t)copy_h);
+            } else {
+                for (int y = 0; y < copy_h; y++) {
+                    memcpy(dst_bgra + (size_t)y * dst_stride,
+                           (const uint8_t *)map.pData + (size_t)y * (size_t)map.RowPitch,
+                           row_bytes);
+                }
+            }
+            result = 1;
+        } else if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            const uint8_t *lut = s->hdr_lut ? s->hdr_lut : rs_hdr_get_fp16_lut(3.0f);
+            for (int y = 0; y < copy_h; y++) {
+                const uint16_t *sr = (const uint16_t *)((const uint8_t *)map.pData + (size_t)y * (size_t)map.RowPitch);
+                uint8_t *dr = dst_bgra + (size_t)y * dst_stride;
+                for (int x = 0; x < copy_w; x++) {
+                    const uint16_t *hp = sr + (size_t)x * 4;
+                    dr[x * 4 + 2] = lut[hp[0]];
+                    dr[x * 4 + 1] = lut[hp[1]];
+                    dr[x * 4 + 0] = lut[hp[2]];
+                    dr[x * 4 + 3] = 255;
+                }
+            }
+            result = 1;
+        }
+        s->ctx->lpVtbl->Unmap(s->ctx, (ID3D11Resource *)s->stg, 0);
+    }
     return result;
 }
 
 // ============================================================================
-// Single-Shot Per-Window Capture via WGC (Zero Extra Copy -> Direct RGBA8!)
+// Single-Shot Local In-Process Per-Window Capture via WGC (Zero Extra Copy)
 // ============================================================================
 struct RsWgcMapped {
     RsWgcSession *sess;
@@ -1042,85 +1320,63 @@ RsWgcMapped *rs_wgc_capture_window_mapped(HWND hwnd, int include_cursor,
 
     RsWgcSession *s = NULL;
     int est_w = 0, est_h = 0, est_hdr = 0;
-    // Prefer WARP for single-shot: ~20ms init vs ~240ms NVIDIA hardware D3D11 cold init!
     if (!rs_wgc_session_open(&s, hwnd, include_cursor, 1, 1, &est_w, &est_h, &est_hdr) || !s) {
         return NULL;
     }
 
-    // Pre-allocate staging texture while DWM prepares the first captured frame
     if (est_w > 0 && est_h > 0) {
         DXGI_FORMAT est_fmt = est_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
         (void)wgc_ensure_staging(s, (UINT)est_w, (UINT)est_h, est_fmt);
     }
 
     __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame *frame = NULL;
-    int pop = wgc_wait_and_pop_latest_frame(s, 500, &frame);
+    int pop = wgc_wait_and_pop_latest_frame_ex(s, 500, &frame, NULL);
     RsWgcMapped *mapped = NULL;
 
     if (pop == 1 && frame) {
-        struct __x_ABI_CWindows_CGraphics_CSizeInt32 csz = { 0, 0 };
-        frame->lpVtbl->get_ContentSize(frame, &csz);
-
-        __x_ABI_CWindows_CGraphics_CDirectX_CDirect3D11_CIDirect3DSurface *surf = NULL;
-        if (SUCCEEDED(frame->lpVtbl->get_Surface(frame, &surf)) && surf) {
-            RsIDirect3DDxgiInterfaceAccess *access = NULL;
-            if (SUCCEEDED(surf->lpVtbl->QueryInterface(surf, &WGC_IID_IDirect3DDxgiInterfaceAccess, (void **)&access)) && access) {
-                ID3D11Texture2D *tex = NULL;
-                if (SUCCEEDED(access->lpVtbl->GetInterface(access, &WGC_IID_ID3D11Texture2D, (void **)&tex)) && tex) {
-                    D3D11_TEXTURE2D_DESC td;
-                    tex->lpVtbl->GetDesc(tex, &td);
-
-                    int eff_w = (csz.Width > 0 && (UINT)csz.Width <= td.Width) ? csz.Width : (int)td.Width;
-                    int eff_h = (csz.Height > 0 && (UINT)csz.Height <= td.Height) ? csz.Height : (int)td.Height;
-                    int cx = 0, cy = 0, cw = eff_w, ch = eff_h;
-                    rs_wgc_compute_window_crop(hwnd, eff_w, eff_h, &cx, &cy, &cw, &ch);
-
-                    if (cw > 0 && ch > 0 &&
-                        (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-                         td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-                         td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) &&
-                        wgc_ensure_staging(s, (UINT)cw, (UINT)ch, td.Format)) {
-                        D3D11_BOX box;
-                        box.left = (UINT)cx;
-                        box.top = (UINT)cy;
-                        box.front = 0;
-                        box.right = (UINT)(cx + cw);
-                        box.bottom = (UINT)(cy + ch);
-                        box.back = 1;
-                        s->ctx->lpVtbl->CopySubresourceRegion(
-                            s->ctx, (ID3D11Resource *)s->stg, 0, 0, 0, 0, (ID3D11Resource *)tex, 0, &box);
-
-                        D3D11_MAPPED_SUBRESOURCE map;
-                        if (SUCCEEDED(s->ctx->lpVtbl->Map(s->ctx, (ID3D11Resource *)s->stg, 0, D3D11_MAP_READ, 0, &map))) {
-                            mapped = (RsWgcMapped *)calloc(1, sizeof(RsWgcMapped));
-                            if (mapped) {
-                                mapped->sess = s;
-                                mapped->data = (const uint8_t *)map.pData;
-                                mapped->pitch = (size_t)map.RowPitch;
-                                mapped->w = (uint32_t)cw;
-                                mapped->h = (uint32_t)ch;
-                                mapped->fmt = td.Format;
-                                *out_w = (uint32_t)cw;
-                                *out_h = (uint32_t)ch;
-                            } else {
-                                s->ctx->lpVtbl->Unmap(s->ctx, (ID3D11Resource *)s->stg, 0);
-                            }
-                        }
-                    }
-                    tex->lpVtbl->Release(tex);
-                }
-                access->lpVtbl->Release(access);
-            }
-            surf->lpVtbl->Release(surf);
-        }
+        uint32_t cw = 0, ch = 0;
+        DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+        int ok_stg = wgc_copy_frame_to_staging(s, frame, &cw, &ch, &fmt);
         wgc_close_obj(frame);
         frame->lpVtbl->Release(frame);
+        if (ok_stg) {
+            D3D11_MAPPED_SUBRESOURCE map;
+            if (SUCCEEDED(s->ctx->lpVtbl->Map(s->ctx, (ID3D11Resource *)s->stg, 0, D3D11_MAP_READ, 0, &map))) {
+                mapped = (RsWgcMapped *)calloc(1, sizeof(RsWgcMapped));
+                if (mapped) {
+                    mapped->sess = s;
+                    mapped->data = (const uint8_t *)map.pData;
+                    mapped->pitch = (size_t)map.RowPitch;
+                    mapped->w = cw;
+                    mapped->h = ch;
+                    mapped->fmt = fmt;
+                    *out_w = cw;
+                    *out_h = ch;
+                } else {
+                    s->ctx->lpVtbl->Unmap(s->ctx, (ID3D11Resource *)s->stg, 0);
+                }
+            }
+        }
     }
 
     if (!mapped) {
         rs_wgc_session_close(s);
     }
     return mapped;
+}
+
+int rs_wgc_mapped_is_uniform(RsWgcMapped *m) {
+    if (!m || !m->data) return 1;
+    if (m->fmt == DXGI_FORMAT_B8G8R8A8_UNORM || m->fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        return rs_pixels_interior_is_uniform(m->data, m->pitch, (int)m->w, (int)m->h,
+                                             RS_PNG_FMT_BGRA8, NULL);
+    }
+    if (m->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        const uint8_t *lut = (m->sess && m->sess->hdr_lut) ? m->sess->hdr_lut : rs_hdr_get_fp16_lut(3.0f);
+        return rs_pixels_interior_is_uniform(m->data, m->pitch, (int)m->w, (int)m->h,
+                                             RS_PNG_FMT_FP16_LUT, lut);
+    }
+    return 0;
 }
 
 size_t rs_wgc_mapped_copy_rgba(RsWgcMapped *m, uint8_t *dst_rgba, size_t dst_cap) {
@@ -1187,7 +1443,7 @@ int rs_wgc_capture_window_rgba(HWND hwnd, int include_cursor,
 }
 
 // ============================================================================
-// PrintWindow (PW_RENDERFULLCONTENT) Fallback for Screenshots & Video
+// PrintWindow (PW_RENDERFULLCONTENT + legacy WM_PRINT) Fallback
 // ============================================================================
 static const uint32_t PW_SENTINEL = 0x00DEADBEu;
 
@@ -1276,8 +1532,16 @@ int rs_printwindow_capture_window_rgba(HWND hwnd, int include_cursor,
         ch = ext.bottom - ext.top;
     }
 
+    int touched = ok_pw && buffer_touched_from_sentinel(bits, wr_w, cx, cy, cw, ch);
+    if (!touched) {
+        fill_sentinel_u32(bits, (size_t)wr_w * (size_t)wr_h);
+        ok_pw = PrintWindow(hwnd, mem, 0);
+        GdiFlush();
+        touched = ok_pw && buffer_touched_from_sentinel(bits, wr_w, cx, cy, cw, ch);
+    }
+
     int ok = 0;
-    if (ok_pw && buffer_touched_from_sentinel(bits, wr_w, cx, cy, cw, ch)) {
+    if (touched) {
         if (include_cursor) {
             draw_cursor_into_window_dc(mem, wr.left, wr.top, wr_w, wr_h);
             GdiFlush();
@@ -1376,5 +1640,924 @@ int rs_printwin_ctx_grab_bgra(RsPrintWinCtx *ctx, HWND hwnd, uint8_t *dst_bgra, 
                ctx->bits + (size_t)(cy + y) * src_stride + (size_t)cx * 4,
                row_bytes);
     }
+    return 1;
+}
+
+// ============================================================================
+// Warm Persistent Idle-Timeout WGC Capture Daemon (Zero Per-Call D3D11/WinRT Init)
+// ============================================================================
+#define RS_DAEMON_MAGIC      0x52535747u /* 'RSWG' */
+#define RS_DOP_SHOT_PNG      1
+#define RS_DOP_SHOT_SHM      2
+
+#define RS_DRESP_OK          1
+#define RS_DRESP_MINIMIZED  -1
+#define RS_DRESP_ERROR      -2
+
+#define RS_DAEMON_MAX_SLOTS      6
+#define RS_DAEMON_SLOT_IDLE_MS   10000ULL
+#define RS_DAEMON_EXIT_IDLE_MS   20000ULL
+
+typedef struct {
+    uint32_t magic;
+    uint32_t op;
+    uint64_t hwnd;
+    int32_t  include_cursor;
+    uint32_t path_len;
+    char     path_utf8[1024];
+} RsDaemonReq;
+
+typedef struct {
+    uint32_t magic;
+    int32_t  status;
+    int32_t  method;
+    uint32_t w;
+    uint32_t h;
+    int32_t  rect[4];
+    uint64_t shm_bytes;
+    char     shm_name[96];
+    char     title[256];
+    char     err[256];
+} RsDaemonResp;
+
+static uint64_t wgc_fnv1a_bytes(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void wgc_build_ipc_names(wchar_t *pipe_name, size_t pipe_cap,
+                                wchar_t *mutex_name, size_t mutex_cap,
+                                wchar_t *exe_path, size_t exe_cap) {
+    wchar_t mod[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, mod, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) wcscpy(mod, L"redshot.exe");
+    if (exe_path && exe_cap > 0) {
+        wcsncpy(exe_path, mod, exe_cap - 1);
+        exe_path[exe_cap - 1] = L'\0';
+    }
+    uint64_t h = 14695981039346656037ULL;
+    h = wgc_fnv1a_bytes(h, mod, wcslen(mod) * sizeof(wchar_t));
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(mod, GetFileExInfoStandard, &fad)) {
+        h = wgc_fnv1a_bytes(h, &fad.nFileSizeLow, sizeof(fad.nFileSizeLow));
+        h = wgc_fnv1a_bytes(h, &fad.nFileSizeHigh, sizeof(fad.nFileSizeHigh));
+        h = wgc_fnv1a_bytes(h, &fad.ftLastWriteTime, sizeof(fad.ftLastWriteTime));
+    }
+    DWORD sid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sid);
+    if (pipe_name && pipe_cap > 0) {
+        swprintf(pipe_name, pipe_cap, L"\\\\.\\pipe\\redshot-wgc-%lu-%016llx",
+                 (unsigned long)sid, (unsigned long long)h);
+    }
+    if (mutex_name && mutex_cap > 0) {
+        swprintf(mutex_name, mutex_cap, L"Local\\redshot-wgc-daemon-%lu-%016llx",
+                 (unsigned long)sid, (unsigned long long)h);
+    }
+}
+
+static int wgc_daemon_disabled(void) {
+    wchar_t buf[16];
+    DWORD n = GetEnvironmentVariableW(L"REDSHOT_NO_DAEMON", buf, 16);
+    return (n > 0 && buf[0] == L'1') ? 1 : 0;
+}
+
+static void wgc_spawn_daemon_async(const wchar_t *exe_path, const wchar_t *mutex_name) {
+    if (!exe_path || !exe_path[0]) return;
+    // If daemon mutex already exists, daemon is already starting or running
+    HANDLE hm = OpenMutexW(SYNCHRONIZE, FALSE, mutex_name);
+    if (hm) {
+        CloseHandle(hm);
+        return;
+    }
+    wchar_t cmd[MAX_PATH + 32];
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --wgc-daemon", exe_path);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    // bInheritHandles = FALSE guarantees parent stdout/stderr pipes are NEVER held open by the daemon!
+    DWORD flags = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB;
+    BOOL ok = CreateProcessW(exe_path, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si, &pi);
+    if (!ok) {
+        flags = CREATE_NO_WINDOW | DETACHED_PROCESS;
+        ok = CreateProcessW(exe_path, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si, &pi);
+    }
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static int wgc_pipe_write_ov(HANDLE hp, HANDLE h_ev, const void *buf, DWORD len, DWORD timeout_ms) {
+    const uint8_t *p = (const uint8_t *)buf;
+    DWORD done = 0;
+    while (done < len) {
+        OVERLAPPED ov;
+        ZeroMemory(&ov, sizeof(ov));
+        ResetEvent(h_ev);
+        ov.hEvent = h_ev;
+        DWORD nw = 0;
+        BOOL ok = WriteFile(hp, p + done, len - done, &nw, &ov);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) return 0;
+            if (WaitForSingleObject(h_ev, timeout_ms) != WAIT_OBJECT_0) {
+                CancelIo(hp);
+                return 0;
+            }
+            if (!GetOverlappedResult(hp, &ov, &nw, FALSE)) return 0;
+        }
+        if (nw == 0) return 0;
+        done += nw;
+    }
+    return 1;
+}
+
+static int wgc_pipe_read_ov(HANDLE hp, HANDLE h_ev, void *buf, DWORD len, DWORD timeout_ms) {
+    uint8_t *p = (uint8_t *)buf;
+    DWORD done = 0;
+    while (done < len) {
+        OVERLAPPED ov;
+        ZeroMemory(&ov, sizeof(ov));
+        ResetEvent(h_ev);
+        ov.hEvent = h_ev;
+        DWORD nr = 0;
+        BOOL ok = ReadFile(hp, p + done, len - done, &nr, &ov);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) return 0;
+            if (WaitForSingleObject(h_ev, timeout_ms) != WAIT_OBJECT_0) {
+                CancelIo(hp);
+                return 0;
+            }
+            if (!GetOverlappedResult(hp, &ov, &nr, FALSE)) return 0;
+        }
+        if (nr == 0) return 0;
+        done += nr;
+    }
+    return 1;
+}
+
+static int wgc_pipe_write_all(HANDLE hp, const void *buf, DWORD len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    DWORD done = 0;
+    while (done < len) {
+        DWORD nw = 0;
+        if (!WriteFile(hp, p + done, len - done, &nw, NULL) || nw == 0) return 0;
+        done += nw;
+    }
+    return 1;
+}
+
+static int wgc_pipe_read_all(HANDLE hp, void *buf, DWORD len) {
+    uint8_t *p = (uint8_t *)buf;
+    DWORD done = 0;
+    while (done < len) {
+        DWORD nr = 0;
+        if (!ReadFile(hp, p + done, len - done, &nr, NULL) || nr == 0) return 0;
+        done += nr;
+    }
+    return 1;
+}
+
+static HANDLE wgc_connect_daemon_pipe(const wchar_t *pipe_name, const wchar_t *exe_path, const wchar_t *mutex_name) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        HANDLE hp = CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (hp != INVALID_HANDLE_VALUE) return hp;
+        DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            if (!WaitNamedPipeW(pipe_name, 1500)) break;
+            continue;
+        }
+        if (err == ERROR_FILE_NOT_FOUND) {
+            wgc_spawn_daemon_async(exe_path, mutex_name);
+        }
+        break;
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+static int wgc_resolve_full_utf8_path(const uint8_t *in_utf8, size_t in_len, char *out_utf8, size_t out_cap) {
+    if (!in_utf8 || in_len == 0 || !out_utf8 || out_cap == 0) return 0;
+    int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)in_utf8, (int)in_len, NULL, 0);
+    if (wn <= 0 || wn > 1020) return 0;
+    wchar_t wrel[1024];
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)in_utf8, (int)in_len, wrel, wn);
+    wrel[wn] = L'\0';
+    wchar_t wabs[1024];
+    DWORD an = GetFullPathNameW(wrel, 1024, wabs, NULL);
+    const wchar_t *use_w = (an > 0 && an < 1024) ? wabs : wrel;
+    int un = WideCharToMultiByte(CP_UTF8, 0, use_w, -1, out_utf8, (int)out_cap, NULL, NULL);
+    return (un > 1) ? (un - 1) : 0;
+}
+
+int rs_wgc_daemon_shot_png(HWND hwnd, int include_cursor,
+                           const uint8_t *path_utf8, size_t path_len,
+                           int32_t *out_rect, uint32_t *out_wh, int32_t *out_method,
+                           char *out_title, size_t title_cap,
+                           char *out_err, size_t err_cap) {
+    if (wgc_daemon_disabled()) return 0;
+    wchar_t pipe_name[128], mutex_name[128], exe_path[MAX_PATH];
+    wgc_build_ipc_names(pipe_name, 128, mutex_name, 128, exe_path, MAX_PATH);
+
+    HANDLE hp = wgc_connect_daemon_pipe(pipe_name, exe_path, mutex_name);
+    if (hp == INVALID_HANDLE_VALUE) return 0;
+
+    RsDaemonReq req;
+    ZeroMemory(&req, sizeof(req));
+    req.magic = RS_DAEMON_MAGIC;
+    req.op = RS_DOP_SHOT_PNG;
+    req.hwnd = (uint64_t)(uintptr_t)hwnd;
+    req.include_cursor = include_cursor ? 1 : 0;
+    int alen = wgc_resolve_full_utf8_path(path_utf8, path_len, req.path_utf8, sizeof(req.path_utf8));
+    if (alen <= 0) {
+        CloseHandle(hp);
+        return 0;
+    }
+    req.path_len = (uint32_t)alen;
+
+    RsDaemonResp resp;
+    ZeroMemory(&resp, sizeof(resp));
+    int io_ok = wgc_pipe_write_all(hp, &req, sizeof(req)) && wgc_pipe_read_all(hp, &resp, sizeof(resp));
+    CloseHandle(hp);
+    if (!io_ok || resp.magic != RS_DAEMON_MAGIC) return 0;
+
+    if (out_method) *out_method = resp.method;
+    if (out_rect) {
+        out_rect[0] = resp.rect[0]; out_rect[1] = resp.rect[1];
+        out_rect[2] = resp.rect[2]; out_rect[3] = resp.rect[3];
+    }
+    if (out_wh) { out_wh[0] = resp.w; out_wh[1] = resp.h; }
+    if (out_title && title_cap > 0) {
+        strncpy(out_title, resp.title, title_cap - 1);
+        out_title[title_cap - 1] = '\0';
+    }
+    if (out_err && err_cap > 0) {
+        strncpy(out_err, resp.err, err_cap - 1);
+        out_err[err_cap - 1] = '\0';
+    }
+    return resp.status;
+}
+
+int rs_wgc_daemon_shot_rgba(HWND hwnd, int include_cursor,
+                            uint8_t **out_rgba, int32_t *out_rect, uint32_t *out_wh, int32_t *out_method,
+                            char *out_title, size_t title_cap,
+                            char *out_err, size_t err_cap) {
+    if (!out_rgba || wgc_daemon_disabled()) return 0;
+    *out_rgba = NULL;
+    wchar_t pipe_name[128], mutex_name[128], exe_path[MAX_PATH];
+    wgc_build_ipc_names(pipe_name, 128, mutex_name, 128, exe_path, MAX_PATH);
+
+    HANDLE hp = wgc_connect_daemon_pipe(pipe_name, exe_path, mutex_name);
+    if (hp == INVALID_HANDLE_VALUE) return 0;
+
+    RsDaemonReq req;
+    ZeroMemory(&req, sizeof(req));
+    req.magic = RS_DAEMON_MAGIC;
+    req.op = RS_DOP_SHOT_SHM;
+    req.hwnd = (uint64_t)(uintptr_t)hwnd;
+    req.include_cursor = include_cursor ? 1 : 0;
+
+    RsDaemonResp resp;
+    ZeroMemory(&resp, sizeof(resp));
+    int io_ok = wgc_pipe_write_all(hp, &req, sizeof(req)) && wgc_pipe_read_all(hp, &resp, sizeof(resp));
+    if (!io_ok || resp.magic != RS_DAEMON_MAGIC) {
+        CloseHandle(hp);
+        return 0;
+    }
+
+    if (resp.status == RS_DRESP_OK && resp.shm_name[0] && resp.shm_bytes > 0) {
+        wchar_t wshm[96];
+        MultiByteToWideChar(CP_UTF8, 0, resp.shm_name, -1, wshm, 96);
+        HANDLE hmap = OpenFileMappingW(FILE_MAP_READ, FALSE, wshm);
+        if (hmap) {
+            void *view = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, (SIZE_T)resp.shm_bytes);
+            if (view) {
+                uint8_t *buf = (uint8_t *)malloc((size_t)resp.shm_bytes);
+                if (buf) {
+                    memcpy(buf, view, (size_t)resp.shm_bytes);
+                    *out_rgba = buf;
+                }
+                UnmapViewOfFile(view);
+            }
+            CloseHandle(hmap);
+        }
+        uint8_t ack = 1;
+        (void)wgc_pipe_write_all(hp, &ack, 1);
+    }
+    CloseHandle(hp);
+
+    if (resp.status == RS_DRESP_OK && !*out_rgba) return 0;
+    if (out_method) *out_method = resp.method;
+    if (out_rect) {
+        out_rect[0] = resp.rect[0]; out_rect[1] = resp.rect[1];
+        out_rect[2] = resp.rect[2]; out_rect[3] = resp.rect[3];
+    }
+    if (out_wh) { out_wh[0] = resp.w; out_wh[1] = resp.h; }
+    if (out_title && title_cap > 0) {
+        strncpy(out_title, resp.title, title_cap - 1);
+        out_title[title_cap - 1] = '\0';
+    }
+    if (out_err && err_cap > 0) {
+        strncpy(out_err, resp.err, err_cap - 1);
+        out_err[err_cap - 1] = '\0';
+    }
+    return resp.status;
+}
+
+typedef struct {
+    HWND          hwnd;
+    int           include_cursor;
+    int           last_covered;
+    int           last_cloaked;
+    int           last_offscreen;
+    int           last_hdr;
+    int           last_w;
+    int           last_h;
+    int           has_frame;
+    uint32_t      frame_w;
+    uint32_t      frame_h;
+    DXGI_FORMAT   frame_fmt;
+    ULONGLONG     last_used_ms;
+    RsWgcSession *sess;
+} WgcDaemonSlot;
+
+typedef struct {
+    ID3D11Device        *dev;
+    ID3D11DeviceContext *ctx;
+    __x_ABI_CWindows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDevice *winrt_dev;
+    RsIGraphicsCaptureItemInterop *item_interop;
+    __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePoolStatics2 *pool_stat2;
+    int                  using_hw;
+    uint32_t             shm_seq;
+    WgcDaemonSlot        slots[RS_DAEMON_MAX_SLOTS];
+} WgcDaemonCtx;
+
+static void daemon_close_slot(WgcDaemonSlot *sl) {
+    if (!sl) return;
+    if (sl->sess) {
+        rs_wgc_session_close(sl->sess);
+        sl->sess = NULL;
+    }
+    ZeroMemory(sl, sizeof(*sl));
+}
+
+static void daemon_evict_stale_slots(WgcDaemonCtx *d, ULONGLONG now_ms) {
+    for (int i = 0; i < RS_DAEMON_MAX_SLOTS; i++) {
+        WgcDaemonSlot *sl = &d->slots[i];
+        if (!sl->sess) continue;
+        int dead = !IsWindow(sl->hwnd) || IsIconic(sl->hwnd) ||
+                   (sl->sess->h_closed_ev && WaitForSingleObject(sl->sess->h_closed_ev, 0) == WAIT_OBJECT_0) ||
+                   (now_ms - sl->last_used_ms > RS_DAEMON_SLOT_IDLE_MS);
+        if (dead) daemon_close_slot(sl);
+    }
+}
+
+static WgcDaemonSlot *daemon_alloc_slot(WgcDaemonCtx *d) {
+    int oldest_idx = 0;
+    ULONGLONG oldest_ms = (ULONGLONG)-1;
+    for (int i = 0; i < RS_DAEMON_MAX_SLOTS; i++) {
+        if (!d->slots[i].sess) return &d->slots[i];
+        if (d->slots[i].last_used_ms < oldest_ms) {
+            oldest_ms = d->slots[i].last_used_ms;
+            oldest_idx = i;
+        }
+    }
+    daemon_close_slot(&d->slots[oldest_idx]);
+    return &d->slots[oldest_idx];
+}
+
+static int daemon_emit_rgba_result(WgcDaemonCtx *d, HANDLE h_pipe, HANDLE h_ev, const RsDaemonReq *req,
+                                   RsDaemonResp *resp, const uint8_t *rgba, uint32_t w, uint32_t h,
+                                   int32_t method, const RECT *rect, const char *title) {
+    resp->w = w;
+    resp->h = h;
+    resp->method = method;
+    resp->rect[0] = rect->left; resp->rect[1] = rect->top;
+    resp->rect[2] = (int32_t)w; resp->rect[3] = (int32_t)h;
+    strncpy(resp->title, title, sizeof(resp->title) - 1);
+
+    if (req->op == RS_DOP_SHOT_PNG) {
+        if (!rs_png_save_pixels((const uint8_t *)req->path_utf8, req->path_len,
+                                rgba, (size_t)w * 4, (int)w, (int)h, RS_PNG_FMT_RGBA8, NULL)) {
+            resp->status = RS_DRESP_ERROR;
+            snprintf(resp->err, sizeof(resp->err), "Failed to save screenshot PNG");
+            (void)wgc_pipe_write_ov(h_pipe, h_ev, resp, sizeof(*resp), 3000);
+            return 0;
+        }
+        resp->status = RS_DRESP_OK;
+        (void)wgc_pipe_write_ov(h_pipe, h_ev, resp, sizeof(*resp), 3000);
+        return 1;
+    }
+
+    // RS_DOP_SHOT_SHM: expose RGBA via temporary named shared memory section until client ACKs
+    size_t total = (size_t)w * (size_t)h * 4;
+    uint32_t seq = ++d->shm_seq;
+    snprintf(resp->shm_name, sizeof(resp->shm_name), "Local\\redshot-wgc-shm-%lu-%lu",
+             (unsigned long)GetCurrentProcessId(), (unsigned long)seq);
+    wchar_t wshm[96];
+    MultiByteToWideChar(CP_UTF8, 0, resp->shm_name, -1, wshm, 96);
+    HANDLE hmap = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                     (DWORD)((uint64_t)total >> 32), (DWORD)(total & 0xFFFFFFFFu), wshm);
+    if (!hmap) {
+        resp->status = RS_DRESP_ERROR;
+        snprintf(resp->err, sizeof(resp->err), "Failed to allocate shared memory for RGBA transfer");
+        (void)wgc_pipe_write_ov(h_pipe, h_ev, resp, sizeof(*resp), 3000);
+        return 0;
+    }
+    void *view = MapViewOfFile(hmap, FILE_MAP_WRITE, 0, 0, total);
+    if (!view) {
+        CloseHandle(hmap);
+        resp->status = RS_DRESP_ERROR;
+        snprintf(resp->err, sizeof(resp->err), "Failed to map shared memory");
+        (void)wgc_pipe_write_ov(h_pipe, h_ev, resp, sizeof(*resp), 3000);
+        return 0;
+    }
+    memcpy(view, rgba, total);
+    UnmapViewOfFile(view);
+
+    resp->shm_bytes = (uint64_t)total;
+    resp->status = RS_DRESP_OK;
+    (void)wgc_pipe_write_ov(h_pipe, h_ev, resp, sizeof(*resp), 3000);
+    uint8_t ack = 0;
+    (void)wgc_pipe_read_ov(h_pipe, h_ev, &ack, 1, 2000);
+    CloseHandle(hmap);
+    return 1;
+}
+
+static void daemon_handle_request(WgcDaemonCtx *d, HANDLE h_pipe, HANDLE h_ev, const RsDaemonReq *req) {
+    RsDaemonResp resp;
+    ZeroMemory(&resp, sizeof(resp));
+    resp.magic = RS_DAEMON_MAGIC;
+    resp.method = RS_CAP_METHOD_SCREEN;
+
+    HWND hwnd = (HWND)(uintptr_t)req->hwnd;
+    if (!hwnd || !IsWindow(hwnd)) {
+        resp.status = RS_DRESP_ERROR;
+        snprintf(resp.err, sizeof(resp.err), "Target window handle is invalid or closed");
+        (void)wgc_pipe_write_ov(h_pipe, h_ev, &resp, sizeof(resp), 3000);
+        return;
+    }
+    if (IsIconic(hwnd)) {
+        resp.status = RS_DRESP_MINIMIZED;
+        resp.method = RS_WIN_ERR_MINIMIZED;
+        snprintf(resp.err, sizeof(resp.err), "Target window is minimized and cannot be captured");
+        (void)wgc_pipe_write_ov(h_pipe, h_ev, &resp, sizeof(resp), 3000);
+        return;
+    }
+
+    RECT ext, wr;
+    if (!rs_get_window_frame_rect(hwnd, &ext, &wr)) {
+        resp.status = RS_DRESP_ERROR;
+        snprintf(resp.err, sizeof(resp.err), "Target window has empty or unreadable bounds");
+        (void)wgc_pipe_write_ov(h_pipe, h_ev, &resp, sizeof(resp), 3000);
+        return;
+    }
+
+    wchar_t wt[256] = L"";
+    GetWindowTextW(hwnd, wt, 256);
+    char title[256];
+    wgc_wide_to_utf8(wt, title, sizeof(title));
+    strncpy(resp.title, title, sizeof(resp.title) - 1);
+
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked));
+    int offscreen = rs_is_rect_completely_offscreen(&ext);
+    int covered = (cloaked != 0 || offscreen) ? 1 : rs_is_window_covered(hwnd, &ext);
+    int ext_w = ext.right - ext.left;
+    int ext_h = ext.bottom - ext.top;
+
+    HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    float sdr_scale = 3.0f;
+    int now_hdr = rs_hdr_query_monitor(hmon, &sdr_scale);
+
+    // 1. Lookup cached WGC session slot for (hwnd, include_cursor)
+    WgcDaemonSlot *sl = NULL;
+    for (int i = 0; i < RS_DAEMON_MAX_SLOTS; i++) {
+        if (d->slots[i].sess &&
+            d->slots[i].hwnd == hwnd &&
+            d->slots[i].include_cursor == req->include_cursor) {
+            sl = &d->slots[i];
+            break;
+        }
+    }
+
+    if (sl) {
+        int changed = (sl->sess->h_closed_ev && WaitForSingleObject(sl->sess->h_closed_ev, 0) == WAIT_OBJECT_0) ||
+                      (sl->last_w != ext_w || sl->last_h != ext_h) ||
+                      (sl->last_hdr != now_hdr) ||
+                      (sl->last_covered != covered) ||
+                      (sl->last_cloaked != (cloaked != 0)) ||
+                      (sl->last_offscreen != offscreen);
+        if (changed) {
+            daemon_close_slot(sl);
+            sl = NULL;
+        }
+    }
+
+    int wgc_ok = 0;
+    int wgc_blank = 0;
+    int opened_fresh = 0;
+
+    if (!sl) {
+        sl = daemon_alloc_slot(d);
+        int cw_est = 0, ch_est = 0, is_hdr = 0;
+        if (wgc_session_open_shared(&sl->sess, hwnd, req->include_cursor, 2,
+                                    d->dev, d->ctx, d->winrt_dev, d->item_interop, d->pool_stat2,
+                                    &cw_est, &ch_est, &is_hdr)) {
+            sl->hwnd = hwnd;
+            sl->include_cursor = req->include_cursor;
+            sl->last_covered = covered;
+            sl->last_cloaked = (cloaked != 0);
+            sl->last_offscreen = offscreen;
+            sl->last_hdr = is_hdr;
+            sl->last_w = ext_w;
+            sl->last_h = ext_h;
+            sl->has_frame = 0;
+            sl->last_used_ms = GetTickCount64();
+            opened_fresh = 1;
+            if (cw_est > 0 && ch_est > 0) {
+                DXGI_FORMAT efmt = is_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+                (void)wgc_ensure_staging(sl->sess, (UINT)cw_est, (UINT)ch_est, efmt);
+            }
+        } else {
+            daemon_close_slot(sl);
+            sl = NULL;
+        }
+    }
+
+    if (sl && sl->sess) {
+        __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame *frame = NULL;
+        int popped = 0;
+        int pop = wgc_wait_and_pop_latest_frame_ex(sl->sess, opened_fresh ? 500 : 0, &frame, &popped);
+        if (pop == 1 && frame) {
+            // If a full 2-buffer pool was drained after an idle pause on a live animating window,
+            // wait briefly (<=20ms) for the newly unblocked fresh frame from DWM!
+            if (!opened_fresh && popped >= sl->sess->max_buffers) {
+                __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame *fresher = NULL;
+                if (wgc_wait_and_pop_latest_frame_ex(sl->sess, 20, &fresher, NULL) == 1 && fresher) {
+                    wgc_close_obj(frame);
+                    frame->lpVtbl->Release(frame);
+                    frame = fresher;
+                }
+            }
+            if (wgc_copy_frame_to_staging(sl->sess, frame, &sl->frame_w, &sl->frame_h, &sl->frame_fmt)) {
+                sl->has_frame = 1;
+            }
+            wgc_close_obj(frame);
+            frame->lpVtbl->Release(frame);
+        } else if (pop == -1) {
+            daemon_close_slot(sl);
+            sl = NULL;
+        }
+
+        if (sl && sl->sess && sl->has_frame && sl->sess->stg) {
+            D3D11_MAPPED_SUBRESOURCE map;
+            if (SUCCEEDED(sl->sess->ctx->lpVtbl->Map(sl->sess->ctx, (ID3D11Resource *)sl->sess->stg,
+                                                     0, D3D11_MAP_READ, 0, &map))) {
+                int fmt_kind = (sl->frame_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                    ? RS_PNG_FMT_FP16_LUT : RS_PNG_FMT_BGRA8;
+                const uint8_t *lut = (fmt_kind == RS_PNG_FMT_FP16_LUT)
+                    ? (sl->sess->hdr_lut ? sl->sess->hdr_lut : rs_hdr_get_fp16_lut(3.0f)) : NULL;
+
+                wgc_blank = rs_pixels_interior_is_uniform((const uint8_t *)map.pData, (size_t)map.RowPitch,
+                                                          (int)sl->frame_w, (int)sl->frame_h, fmt_kind, lut);
+                if (!wgc_blank) {
+                    wgc_ok = 1;
+                    resp.w = sl->frame_w;
+                    resp.h = sl->frame_h;
+                    resp.method = RS_CAP_METHOD_WGC;
+                    resp.rect[0] = ext.left; resp.rect[1] = ext.top;
+                    resp.rect[2] = (int32_t)sl->frame_w; resp.rect[3] = (int32_t)sl->frame_h;
+
+                    if (req->op == RS_DOP_SHOT_PNG) {
+                        if (rs_png_save_pixels((const uint8_t *)req->path_utf8, req->path_len,
+                                               (const uint8_t *)map.pData, (size_t)map.RowPitch,
+                                               (int)sl->frame_w, (int)sl->frame_h, fmt_kind, lut)) {
+                            resp.status = RS_DRESP_OK;
+                        } else {
+                            resp.status = RS_DRESP_ERROR;
+                            snprintf(resp.err, sizeof(resp.err), "Failed to save screenshot PNG");
+                        }
+                        sl->sess->ctx->lpVtbl->Unmap(sl->sess->ctx, (ID3D11Resource *)sl->sess->stg, 0);
+                        sl->last_used_ms = GetTickCount64();
+                        if (!sl->sess->borderless_ok) daemon_close_slot(sl);
+                        (void)wgc_pipe_write_ov(h_pipe, h_ev, &resp, sizeof(resp), 3000);
+                        return;
+                    } else {
+                        // RS_DOP_SHOT_SHM: convert straight from mapped staging into shared memory!
+                        size_t total = (size_t)sl->frame_w * (size_t)sl->frame_h * 4;
+                        uint32_t seq = ++d->shm_seq;
+                        snprintf(resp.shm_name, sizeof(resp.shm_name), "Local\\redshot-wgc-shm-%lu-%lu",
+                                 (unsigned long)GetCurrentProcessId(), (unsigned long)seq);
+                        wchar_t wshm[96];
+                        MultiByteToWideChar(CP_UTF8, 0, resp.shm_name, -1, wshm, 96);
+                        HANDLE hmap = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                                         (DWORD)((uint64_t)total >> 32),
+                                                         (DWORD)(total & 0xFFFFFFFFu), wshm);
+                        void *view = hmap ? MapViewOfFile(hmap, FILE_MAP_WRITE, 0, 0, total) : NULL;
+                        if (view) {
+                            if (fmt_kind == RS_PNG_FMT_FP16_LUT) {
+                                convert_fp16_rows((const uint8_t *)map.pData, (size_t)map.RowPitch,
+                                                  (uint8_t *)view, (int)sl->frame_w, (int)sl->frame_h, 1, lut);
+                            } else {
+                                rs_bgra_to_rgba_rows((const uint8_t *)map.pData, (size_t)map.RowPitch,
+                                                     (uint8_t *)view, (int)sl->frame_w, (int)sl->frame_h);
+                            }
+                            UnmapViewOfFile(view);
+                            sl->sess->ctx->lpVtbl->Unmap(sl->sess->ctx, (ID3D11Resource *)sl->sess->stg, 0);
+                            sl->last_used_ms = GetTickCount64();
+                            if (!sl->sess->borderless_ok) daemon_close_slot(sl);
+                            resp.shm_bytes = (uint64_t)total;
+                            resp.status = RS_DRESP_OK;
+                            (void)wgc_pipe_write_ov(h_pipe, h_ev, &resp, sizeof(resp), 3000);
+                            uint8_t ack = 0;
+                            (void)wgc_pipe_read_ov(h_pipe, h_ev, &ack, 1, 2000);
+                            CloseHandle(hmap);
+                            return;
+                        }
+                        if (hmap) CloseHandle(hmap);
+                        sl->sess->ctx->lpVtbl->Unmap(sl->sess->ctx, (ID3D11Resource *)sl->sess->stg, 0);
+                        resp.status = RS_DRESP_ERROR;
+                        snprintf(resp.err, sizeof(resp.err), "Failed to allocate RGBA shared memory");
+                        (void)wgc_pipe_write_ov(h_pipe, h_ev, &resp, sizeof(resp), 3000);
+                        return;
+                    }
+                }
+                sl->sess->ctx->lpVtbl->Unmap(sl->sess->ctx, (ID3D11Resource *)sl->sess->stg, 0);
+                // Blank frame detected — never keep a blank session cached
+                daemon_close_slot(sl);
+                sl = NULL;
+            }
+        }
+        if (sl && !sl->has_frame) {
+            daemon_close_slot(sl);
+            sl = NULL;
+        }
+    }
+
+    // 2. WGC either failed or produced a near-uniform blank frame.
+    //    - If visible (unoccluded, on-screen, uncloaked) and WGC was blank -> direct screen copy fallback.
+    //    - If covered / offscreen / cloaked (or WGC failed) -> try PrintWindow; if non-blank, return it!
+    //    - If still blank while covered / offscreen / cloaked / locked -> return error (never blank PNG!).
+    int is_visible = (!covered && cloaked == 0 && !offscreen && !rs_is_session_locked_or_disconnected());
+
+    if (!wgc_ok && !(wgc_blank && is_visible)) {
+        uint8_t *pw_rgba = NULL;
+        uint32_t pw_w = 0, pw_h = 0;
+        if (rs_printwindow_capture_window_rgba(hwnd, req->include_cursor, &pw_rgba, &pw_w, &pw_h) &&
+            pw_rgba && pw_w > 0 && pw_h > 0) {
+            if (!rs_pixels_interior_is_uniform(pw_rgba, (size_t)pw_w * 4, (int)pw_w, (int)pw_h,
+                                               RS_PNG_FMT_RGBA8, NULL)) {
+                (void)daemon_emit_rgba_result(d, h_pipe, h_ev, req, &resp, pw_rgba, pw_w, pw_h,
+                                              RS_CAP_METHOD_PRINTWINDOW, &ext, title);
+                free(pw_rgba);
+                return;
+            }
+            free(pw_rgba);
+        }
+    }
+
+    if (is_visible) {
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        RECT cl = ext;
+        if (cl.left < vx) cl.left = vx;
+        if (cl.top < vy) cl.top = vy;
+        if (cl.right > vr) cl.right = vr;
+        if (cl.bottom > vb) cl.bottom = vb;
+        int rw = cl.right - cl.left;
+        int rh = cl.bottom - cl.top;
+        uint8_t *scr_rgba = NULL;
+        if (rw > 4 && rh > 4 && rs_capture_screen_rect_rgba(cl.left, cl.top, rw, rh, req->include_cursor, &scr_rgba) && scr_rgba) {
+            (void)daemon_emit_rgba_result(d, h_pipe, h_ev, req, &resp, scr_rgba, (uint32_t)rw, (uint32_t)rh,
+                                          RS_CAP_METHOD_SCREEN, &cl, title);
+            free(scr_rgba);
+            return;
+        }
+    }
+
+    // Covered / offscreen / cloaked / locked blank frame -> explicit error, NO blank PNG written!
+    resp.status = RS_DRESP_ERROR;
+    const char *label = title[0] ? title : "window";
+    if (rs_is_session_locked_or_disconnected()) {
+        snprintf(resp.err, sizeof(resp.err),
+                 "Session desktop is locked or disconnected and '%s' produced a blank frame", label);
+    } else if (cloaked != 0) {
+        snprintf(resp.err, sizeof(resp.err),
+                 "Window '%s' is cloaked (e.g. on another virtual desktop) and produced a blank frame", label);
+    } else if (offscreen) {
+        snprintf(resp.err, sizeof(resp.err),
+                 "Window '%s' is offscreen and produced a blank frame", label);
+    } else {
+        snprintf(resp.err, sizeof(resp.err),
+                 "Window '%s' is covered and produced a blank frame (the application likely suspends rendering while occluded)", label);
+    }
+    (void)wgc_pipe_write_ov(h_pipe, h_ev, &resp, sizeof(resp), 3000);
+}
+
+int32_t rs_wgc_run_daemon(void) {
+    rs_init_dpi_awareness();
+    wchar_t pipe_name[128], mutex_name[128];
+    wgc_build_ipc_names(pipe_name, 128, mutex_name, 128, NULL, 0);
+
+    HANDLE h_mutex = CreateMutexW(NULL, FALSE, mutex_name);
+    if (!h_mutex) return 0;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h_mutex);
+        return 1;
+    }
+
+    if (!ensure_winrt_mta() || !ensure_d3d11_loaded()) {
+        CloseHandle(h_mutex);
+        return 0;
+    }
+
+    WgcDaemonCtx d;
+    ZeroMemory(&d, sizeof(d));
+
+    // Cache WinRT activation factories ONCE for the entire daemon lifetime
+    HSTRING hs_item = wgc_make_hs(L"Windows.Graphics.Capture.GraphicsCaptureItem");
+    HRESULT hr1 = RoGetActivationFactory(hs_item, &WGC_IID_IGraphicsCaptureItemInterop, (void **)&d.item_interop);
+    WindowsDeleteString(hs_item);
+    HSTRING hs_pool = wgc_make_hs(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool");
+    HRESULT hr2 = RoGetActivationFactory(hs_pool, &WGC_IID_IDirect3D11CaptureFramePoolStatics2, (void **)&d.pool_stat2);
+    WindowsDeleteString(hs_pool);
+    if (FAILED(hr1) || FAILED(hr2) || !d.item_interop || !d.pool_stat2) {
+        if (d.item_interop) d.item_interop->lpVtbl->Release(d.item_interop);
+        if (d.pool_stat2) d.pool_stat2->lpVtbl->Release(d.pool_stat2);
+        CloseHandle(h_mutex);
+        return 0;
+    }
+
+    // Stage 1: Instant WARP device (~18ms) so the named pipe is ready BEFORE Call 1 even exits!
+    WgcDevInitArgs warp_args;
+    ZeroMemory(&warp_args, sizeof(warp_args));
+    warp_args.prefer_warp = 1;
+    wgc_dev_init_thread(&warp_args);
+    if (!warp_args.ok) {
+        d.item_interop->lpVtbl->Release(d.item_interop);
+        d.pool_stat2->lpVtbl->Release(d.pool_stat2);
+        CloseHandle(h_mutex);
+        return 0;
+    }
+    d.dev = warp_args.dev;
+    d.ctx = warp_args.ctx;
+    d.winrt_dev = wgc_wrap_winrt_dev(d.dev);
+    if (!d.winrt_dev) {
+        d.ctx->lpVtbl->Release(d.ctx);
+        d.dev->lpVtbl->Release(d.dev);
+        d.item_interop->lpVtbl->Release(d.item_interop);
+        d.pool_stat2->lpVtbl->Release(d.pool_stat2);
+        CloseHandle(h_mutex);
+        return 0;
+    }
+
+    // Stage 2: Kick off Hardware GPU D3D11 init asynchronously (~200ms) for 2.5ms readback once ready!
+    WgcDevInitArgs hw_args;
+    ZeroMemory(&hw_args, sizeof(hw_args));
+    hw_args.prefer_warp = 0;
+    hw_args.strict_driver = 1;
+    HANDLE h_hw_thread = CreateThread(NULL, 0, wgc_dev_init_thread, &hw_args, 0, NULL);
+
+    HANDLE h_pipe = CreateNamedPipeW(
+        pipe_name,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1,
+        (DWORD)sizeof(RsDaemonResp) * 2,
+        (DWORD)sizeof(RsDaemonReq) * 2,
+        1500,
+        NULL);
+    if (h_pipe == INVALID_HANDLE_VALUE) {
+        if (h_hw_thread) {
+            WaitForSingleObject(h_hw_thread, 5000);
+            CloseHandle(h_hw_thread);
+            if (hw_args.ctx) hw_args.ctx->lpVtbl->Release(hw_args.ctx);
+            if (hw_args.dev) hw_args.dev->lpVtbl->Release(hw_args.dev);
+        }
+        wgc_close_obj(d.winrt_dev);
+        d.winrt_dev->lpVtbl->Release(d.winrt_dev);
+        d.ctx->lpVtbl->Release(d.ctx);
+        d.dev->lpVtbl->Release(d.dev);
+        d.item_interop->lpVtbl->Release(d.item_interop);
+        d.pool_stat2->lpVtbl->Release(d.pool_stat2);
+        CloseHandle(h_mutex);
+        return 0;
+    }
+
+    HANDLE h_ov_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ULONGLONG last_req_ms = GetTickCount64();
+
+    for (;;) {
+        // Opportunistically upgrade from WARP to Hardware GPU once background init finishes
+        if (h_hw_thread && WaitForSingleObject(h_hw_thread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(h_hw_thread);
+            h_hw_thread = NULL;
+            if (hw_args.ok && hw_args.dev && hw_args.ctx) {
+                __x_ABI_CWindows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDevice *hw_wdev = wgc_wrap_winrt_dev(hw_args.dev);
+                if (hw_wdev) {
+                    for (int i = 0; i < RS_DAEMON_MAX_SLOTS; i++) daemon_close_slot(&d.slots[i]);
+                    wgc_close_obj(d.winrt_dev);
+                    d.winrt_dev->lpVtbl->Release(d.winrt_dev);
+                    d.ctx->lpVtbl->Release(d.ctx);
+                    d.dev->lpVtbl->Release(d.dev);
+                    d.dev = hw_args.dev;
+                    d.ctx = hw_args.ctx;
+                    d.winrt_dev = hw_wdev;
+                    d.using_hw = 1;
+                } else {
+                    hw_args.ctx->lpVtbl->Release(hw_args.ctx);
+                    hw_args.dev->lpVtbl->Release(hw_args.dev);
+                }
+            }
+        }
+
+        OVERLAPPED ov;
+        ZeroMemory(&ov, sizeof(ov));
+        ResetEvent(h_ov_ev);
+        ov.hEvent = h_ov_ev;
+
+        BOOL connected = ConnectNamedPipe(h_pipe, &ov);
+        if (!connected) {
+            DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            } else if (err == ERROR_IO_PENDING) {
+                while (!connected) {
+                    DWORD w = WaitForSingleObject(h_ov_ev, 1000);
+                    if (w == WAIT_OBJECT_0) {
+                        DWORD dummy = 0;
+                        if (GetOverlappedResult(h_pipe, &ov, &dummy, FALSE)) {
+                            connected = TRUE;
+                        }
+                        break;
+                    }
+                    ULONGLONG now = GetTickCount64();
+                    daemon_evict_stale_slots(&d, now);
+                    if (now - last_req_ms > RS_DAEMON_EXIT_IDLE_MS) {
+                        CancelIo(h_pipe);
+                        goto shutdown;
+                    }
+                    // Also check HW upgrade while idle so next call immediately uses Hardware GPU!
+                    if (h_hw_thread && WaitForSingleObject(h_hw_thread, 0) == WAIT_OBJECT_0) {
+                        CloseHandle(h_hw_thread);
+                        h_hw_thread = NULL;
+                        if (hw_args.ok && hw_args.dev && hw_args.ctx) {
+                            __x_ABI_CWindows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDevice *hw_wdev = wgc_wrap_winrt_dev(hw_args.dev);
+                            if (hw_wdev) {
+                                for (int i = 0; i < RS_DAEMON_MAX_SLOTS; i++) daemon_close_slot(&d.slots[i]);
+                                wgc_close_obj(d.winrt_dev);
+                                d.winrt_dev->lpVtbl->Release(d.winrt_dev);
+                                d.ctx->lpVtbl->Release(d.ctx);
+                                d.dev->lpVtbl->Release(d.dev);
+                                d.dev = hw_args.dev;
+                                d.ctx = hw_args.ctx;
+                                d.winrt_dev = hw_wdev;
+                                d.using_hw = 1;
+                            } else {
+                                hw_args.ctx->lpVtbl->Release(hw_args.ctx);
+                                hw_args.dev->lpVtbl->Release(hw_args.dev);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (connected) {
+            RsDaemonReq req;
+            ZeroMemory(&req, sizeof(req));
+            if (wgc_pipe_read_ov(h_pipe, h_ov_ev, &req, sizeof(req), 3000) && req.magic == RS_DAEMON_MAGIC) {
+                last_req_ms = GetTickCount64();
+                daemon_handle_request(&d, h_pipe, h_ov_ev, &req);
+                FlushFileBuffers(h_pipe);
+            }
+            DisconnectNamedPipe(h_pipe);
+        }
+    }
+
+shutdown:
+    for (int i = 0; i < RS_DAEMON_MAX_SLOTS; i++) daemon_close_slot(&d.slots[i]);
+    CloseHandle(h_ov_ev);
+    CloseHandle(h_pipe);
+    if (h_hw_thread) {
+        WaitForSingleObject(h_hw_thread, 3000);
+        CloseHandle(h_hw_thread);
+        if (hw_args.ctx) hw_args.ctx->lpVtbl->Release(hw_args.ctx);
+        if (hw_args.dev) hw_args.dev->lpVtbl->Release(hw_args.dev);
+    }
+    wgc_close_obj(d.winrt_dev);
+    d.winrt_dev->lpVtbl->Release(d.winrt_dev);
+    d.ctx->lpVtbl->Release(d.ctx);
+    d.dev->lpVtbl->Release(d.dev);
+    d.item_interop->lpVtbl->Release(d.item_interop);
+    d.pool_stat2->lpVtbl->Release(d.pool_stat2);
+    CloseHandle(h_mutex);
     return 1;
 }

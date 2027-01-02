@@ -211,8 +211,20 @@ typedef union {
 typedef int (*RsXErrorHandler)(RsDisplay *, void *);
 
 typedef struct {
+    RsXID  shmseg;
+    int    shmid;
+    char  *shmaddr;
+    RsBool readOnly;
+} RsXShmSegmentInfo;
+
+typedef struct {
     void *lib;
     int   loaded;
+    void *ext_lib;
+    int   shm_loaded;
+    void *comp_lib;
+    int   comp_loaded;
+
     RsStatus    (*XInitThreads)(void);
     RsDisplay  *(*XOpenDisplay)(const char *);
     int         (*XCloseDisplay)(RsDisplay *);
@@ -239,6 +251,10 @@ typedef struct {
     int         (*XNextEvent)(RsDisplay *, RsXEvent *);
     int         (*XConnectionNumber)(RsDisplay *);
     RsStatus    (*XGetWindowAttributes)(RsDisplay *, RsWindow, RsXWindowAttributes *);
+    RsStatus    (*XGetGeometry)(RsDisplay *, RsDrawable, RsWindow *, int *, int *,
+                                unsigned int *, unsigned int *, unsigned int *, unsigned int *);
+    RsStatus    (*XQueryTree)(RsDisplay *, RsWindow, RsWindow *, RsWindow *, RsWindow **, unsigned int *);
+    int         (*XFreePixmap)(RsDisplay *, RsXID);
     RsBool      (*XTranslateCoordinates)(RsDisplay *, RsWindow, RsWindow, int, int, int *, int *, RsWindow *);
     RsXImage   *(*XGetImage)(RsDisplay *, RsDrawable, int, int, unsigned int, unsigned int, unsigned long, int);
     RsXImage   *(*XCreateImage)(RsDisplay *, RsVisual *, unsigned int, int, int, char *, unsigned int, unsigned int, int, int);
@@ -264,8 +280,26 @@ typedef struct {
     int         (*XWarpPointer)(RsDisplay *, RsWindow, RsWindow, int, int, unsigned int, unsigned int, int, int);
     int         (*XSendEvent)(RsDisplay *, RsWindow, RsBool, long, RsXEvent *);
     RsXErrorHandler (*XSetErrorHandler)(RsXErrorHandler);
+
+    // Optional MIT-SHM (libXext.so.6) for zero-copy local X11/Xvfb capture
+    RsBool      (*XShmQueryExtension)(RsDisplay *);
+    RsXImage   *(*XShmCreateImage)(RsDisplay *, RsVisual *, unsigned int, int, char *,
+                                   RsXShmSegmentInfo *, unsigned int, unsigned int);
+    RsStatus    (*XShmAttach)(RsDisplay *, RsXShmSegmentInfo *);
+    RsStatus    (*XShmDetach)(RsDisplay *, RsXShmSegmentInfo *);
+    RsBool      (*XShmGetImage)(RsDisplay *, RsDrawable, RsXImage *, int, int, unsigned long);
+
+    // Optional XComposite (libXcomposite.so.1) for offscreen/occluded composited window pixmaps
+    RsBool      (*XCompositeQueryExtension)(RsDisplay *, int *, int *);
+    RsXID       (*XCompositeNameWindowPixmap)(RsDisplay *, RsWindow);
 } RsX11Api;
 
-extern RsX11Api *rs_x11_api(void);
-extern int       rs_x11_err_seen(void);
-extern void      rs_x11_err_reset(void);
+extern RsX11Api   *rs_x11_api(void);
+extern int         rs_x11_err_seen(void);
+extern void        rs_x11_err_reset(void);
+extern const char *rs_x11_display_name(void);
+extern int         rs_x11_has_explicit_display(void);
+extern RsDisplay  *rs_x11_open_display(void);
+extern void        rs_linux_set_last_error(const char *fmt, ...);
+extern void        rs_linux_clear_last_error(void);
+extern void        rs_linux_set_last_method(int32_t method);

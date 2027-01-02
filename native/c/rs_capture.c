@@ -13,7 +13,9 @@
 #include <dwmapi.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
+#include <objbase.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -892,84 +894,355 @@ int32_t rs_bench_region_overlay(double *out_ms, size_t out_len) {
     return 0;
 }
 
-uint64_t rs_capture_window_hwnd(uint64_t hwnd_u64, int32_t include_cursor,
-                                int32_t *out_rect, size_t out_rect_len,
-                                int32_t *out_method, size_t out_method_len) {
-    HWND hwnd = (HWND)(uintptr_t)hwnd_u64;
+// ============================================================================
+// Headless / Offscreen / Virtual-Desktop / Blank-Frame / Warm Daemon Helpers
+// ============================================================================
+static char    g_win_last_error[256] = "";
+static int32_t g_win_last_method = RS_CAP_METHOD_SCREEN;
+
+static void win_set_last_error(const char *fmt, ...) {
+    if (!fmt) { g_win_last_error[0] = '\0'; return; }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_win_last_error, sizeof(g_win_last_error), fmt, ap);
+    va_end(ap);
+    g_win_last_error[sizeof(g_win_last_error) - 1] = '\0';
+}
+
+void rs_set_display(const uint8_t *disp_utf8, size_t disp_len) {
+    (void)disp_utf8; (void)disp_len;
+}
+
+int32_t rs_has_display_override(void) {
+    return 0;
+}
+
+int32_t rs_last_error(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0 || g_win_last_error[0] == '\0') return 0;
+    size_t n = strlen(g_win_last_error);
+    if (n > out_cap) n = out_cap;
+    memcpy(out_buf, g_win_last_error, n);
+    return (int32_t)n;
+}
+
+int32_t rs_last_capture_method(void) {
+    return g_win_last_method;
+}
+
+typedef struct RsIVirtualDesktopManagerVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid, void **ppvObject);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG   (STDMETHODCALLTYPE *Release)(void *This);
+    HRESULT (STDMETHODCALLTYPE *IsWindowOnCurrentVirtualDesktop)(void *This, HWND topLevelWindow, BOOL *onCurrentDesktop);
+    HRESULT (STDMETHODCALLTYPE *GetWindowDesktopId)(void *This, HWND topLevelWindow, GUID *desktopId);
+    HRESULT (STDMETHODCALLTYPE *MoveWindowToDesktop)(void *This, HWND topLevelWindow, REFGUID desktopId);
+} RsIVirtualDesktopManagerVtbl;
+
+typedef struct RsIVirtualDesktopManager {
+    const RsIVirtualDesktopManagerVtbl *lpVtbl;
+} RsIVirtualDesktopManager;
+
+// Returns 1 if a DWM_CLOAKED_SHELL window is a genuine top-level window on another Virtual Desktop
+static int is_window_on_other_virtual_desktop(HWND hwnd) {
+    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return 0;
+    static const CLSID kCLSID_VDM =
+        {0xaa509086, 0x5ca9, 0x4c25, {0x8f, 0x95, 0x58, 0x9d, 0x3c, 0x07, 0xb4, 0x8a}};
+    static const IID kIID_IVDM =
+        {0xa5cd92ff, 0x29be, 0x454c, {0x8d, 0x04, 0xd8, 0x28, 0x79, 0xfb, 0x3f, 0x1b}};
+
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int did_co = SUCCEEDED(hr_co);
+    int on_other = 0;
+    RsIVirtualDesktopManager *vdm = NULL;
+    if (SUCCEEDED(CoCreateInstance(&kCLSID_VDM, NULL, CLSCTX_INPROC_SERVER, &kIID_IVDM, (void **)&vdm)) && vdm) {
+        BOOL on_cur = TRUE;
+        GUID did;
+        ZeroMemory(&did, sizeof(did));
+        if (SUCCEEDED(vdm->lpVtbl->IsWindowOnCurrentVirtualDesktop(vdm, hwnd, &on_cur)) && !on_cur &&
+            SUCCEEDED(vdm->lpVtbl->GetWindowDesktopId(vdm, hwnd, &did))) {
+            static const GUID kGuidZero = {0};
+            if (!IsEqualGUID(&did, &kGuidZero)) {
+                on_other = 1;
+            }
+        }
+        vdm->lpVtbl->Release(vdm);
+    }
+    if (did_co) CoUninitialize();
+    return on_other;
+}
+
+int rs_capture_screen_rect_rgba(int x, int y, int w, int h, int include_cursor, uint8_t **out_rgba) {
+    if (!out_rgba || w <= 0 || h <= 0) return 0;
+    *out_rgba = NULL;
+    uint8_t *bgra = NULL;
+    HBITMAP dib = capture_screen_dib(x, y, w, h, include_cursor, &bgra);
+    if (!dib || !bgra) {
+        if (dib) DeleteObject(dib);
+        return 0;
+    }
+    uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
+    if (rgba) {
+        rs_bgra_to_rgba_rows(bgra, (size_t)w * 4, rgba, w, h);
+    }
+    DeleteObject(dib);
+    if (!rgba) return 0;
+    *out_rgba = rgba;
+    return 1;
+}
+
+static uint64_t capture_window_hwnd_local(HWND hwnd, int32_t include_cursor,
+                                          int32_t *out_rect, size_t out_rect_len,
+                                          int32_t *out_method, size_t out_method_len) {
+    g_win_last_error[0] = '\0';
     if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
-    if (hwnd == NULL || !IsWindow(hwnd)) return 0;
+    if (hwnd == NULL || !IsWindow(hwnd)) {
+        win_set_last_error("Target window handle is invalid or closed");
+        return 0;
+    }
     if (IsIconic(hwnd)) {
         if (out_method && out_method_len >= 1) out_method[0] = RS_WIN_ERR_MINIMIZED;
+        win_set_last_error("Target window is minimized and cannot be captured");
         return 0;
     }
 
     RECT ext, wr;
-    if (!rs_get_window_frame_rect(hwnd, &ext, &wr)) return 0;
+    if (!rs_get_window_frame_rect(hwnd, &ext, &wr)) {
+        win_set_last_error("Target window has empty or unreadable bounds");
+        return 0;
+    }
 
     wchar_t wt[256] = L"";
     GetWindowTextW(hwnd, wt, 256);
     char title[256];
     wide_to_utf8_fixed(wt, title, sizeof(title));
 
-    uint8_t *rgba = NULL;
-    uint32_t cw = 0, ch = 0;
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked));
+    int offscreen = rs_is_rect_completely_offscreen(&ext);
+    int covered = (cloaked != 0 || offscreen) ? 1 : rs_is_window_covered(hwnd, &ext);
+    int locked = rs_is_session_locked_or_disconnected();
+    int is_visible = (!covered && cloaked == 0 && !offscreen && !locked);
 
-    // 1. Primary: Windows.Graphics.Capture (zero-copy mapped staging -> caller RGBA buffer!)
+    uint32_t cw = 0, ch = 0;
+    int wgc_blank = 0;
+
+    // 1. Primary: Windows.Graphics.Capture (zero-copy mapped staging)
     RsWgcMapped *mapped = rs_wgc_capture_window_mapped(hwnd, include_cursor, &cw, &ch);
     if (mapped && cw > 0 && ch > 0) {
-        RsCaptureBuf *cap = (RsCaptureBuf *)calloc(1, sizeof(RsCaptureBuf));
-        if (cap) {
-            cap->w = cw;
-            cap->h = ch;
-            cap->wgc_mapped = mapped;
-            strncpy(cap->title, title, sizeof(cap->title) - 1);
-            if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_WGC;
-            if (out_rect && out_rect_len >= 4) {
-                out_rect[0] = ext.left; out_rect[1] = ext.top;
-                out_rect[2] = (int32_t)cw; out_rect[3] = (int32_t)ch;
+        wgc_blank = rs_wgc_mapped_is_uniform(mapped);
+        if (!wgc_blank) {
+            RsCaptureBuf *cap = (RsCaptureBuf *)calloc(1, sizeof(RsCaptureBuf));
+            if (cap) {
+                cap->w = cw;
+                cap->h = ch;
+                cap->wgc_mapped = mapped;
+                strncpy(cap->title, title, sizeof(cap->title) - 1);
+                g_win_last_method = RS_CAP_METHOD_WGC;
+                if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_WGC;
+                if (out_rect && out_rect_len >= 4) {
+                    out_rect[0] = ext.left; out_rect[1] = ext.top;
+                    out_rect[2] = (int32_t)cw; out_rect[3] = (int32_t)ch;
+                }
+                return (uint64_t)(uintptr_t)cap;
             }
-            return (uint64_t)(uintptr_t)cap;
         }
         rs_wgc_mapped_free(mapped);
+        mapped = NULL;
     }
 
-    // 2. Fallback: PrintWindow with PW_RENDERFULLCONTENT
-    if (rs_printwindow_capture_window_rgba(hwnd, include_cursor, &rgba, &cw, &ch) && rgba && cw > 0 && ch > 0) {
-        if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_PRINTWINDOW;
-        if (out_rect && out_rect_len >= 4) {
-            out_rect[0] = ext.left; out_rect[1] = ext.top;
-            out_rect[2] = (int32_t)cw; out_rect[3] = (int32_t)ch;
-        }
-        return rs_cap_create_from_rgba(cw, ch, rgba, title);
-    }
-
-    // 3. Final fallback: Screen-rect copy (clamped to virtual desktop)
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    RECT cl = ext;
-    if (cl.left < vx) cl.left = vx;
-    if (cl.top < vy) cl.top = vy;
-    if (cl.right > vr) cl.right = vr;
-    if (cl.bottom > vb) cl.bottom = vb;
-    int rw = cl.right - cl.left;
-    int rh = cl.bottom - cl.top;
-    if (rw <= 4 || rh <= 4) return 0;
-
-    uint8_t *bgra = NULL;
-    HBITMAP dib = capture_screen_dib(cl.left, cl.top, rw, rh, include_cursor, &bgra);
-    if (dib == NULL) return 0;
-
-    uint64_t h = make_capture_from_bgra_crop(bgra, rw, rh, 0, 0, rw, rh, title);
-    DeleteObject(dib);
-    if (h != 0) {
-        if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
-        if (out_rect && out_rect_len >= 4) {
-            out_rect[0] = cl.left; out_rect[1] = cl.top; out_rect[2] = rw; out_rect[3] = rh;
+    // 2. If WGC failed outright OR returned blank on a covered/offscreen/cloaked window,
+    //    try PrintWindow (PW_RENDERFULLCONTENT + legacy fallback); accept only if non-uniform.
+    //    If WGC returned blank on a visible (unoccluded) window, fall straight back to screen copy!
+    if (!(wgc_blank && is_visible)) {
+        uint8_t *pw_rgba = NULL;
+        uint32_t pw_w = 0, pw_h = 0;
+        if (rs_printwindow_capture_window_rgba(hwnd, include_cursor, &pw_rgba, &pw_w, &pw_h) &&
+            pw_rgba && pw_w > 0 && pw_h > 0) {
+            if (!rs_pixels_interior_is_uniform(pw_rgba, (size_t)pw_w * 4, (int)pw_w, (int)pw_h,
+                                               RS_PNG_FMT_RGBA8, NULL)) {
+                g_win_last_method = RS_CAP_METHOD_PRINTWINDOW;
+                if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_PRINTWINDOW;
+                if (out_rect && out_rect_len >= 4) {
+                    out_rect[0] = ext.left; out_rect[1] = ext.top;
+                    out_rect[2] = (int32_t)pw_w; out_rect[3] = (int32_t)pw_h;
+                }
+                return rs_cap_create_from_rgba(pw_w, pw_h, pw_rgba, title);
+            }
+            free(pw_rgba);
         }
     }
-    return h;
+
+    // 3. Visible on-screen window -> fall back cleanly to screen-rect copy
+    if (is_visible) {
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        RECT cl = ext;
+        if (cl.left < vx) cl.left = vx;
+        if (cl.top < vy) cl.top = vy;
+        if (cl.right > vr) cl.right = vr;
+        if (cl.bottom > vb) cl.bottom = vb;
+        int rw = cl.right - cl.left;
+        int rh = cl.bottom - cl.top;
+        if (rw > 4 && rh > 4) {
+            uint8_t *bgra = NULL;
+            HBITMAP dib = capture_screen_dib(cl.left, cl.top, rw, rh, include_cursor, &bgra);
+            if (dib != NULL) {
+                uint64_t h = make_capture_from_bgra_crop(bgra, rw, rh, 0, 0, rw, rh, title);
+                DeleteObject(dib);
+                if (h != 0) {
+                    g_win_last_method = RS_CAP_METHOD_SCREEN;
+                    if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
+                    if (out_rect && out_rect_len >= 4) {
+                        out_rect[0] = cl.left; out_rect[1] = cl.top; out_rect[2] = rw; out_rect[3] = rh;
+                    }
+                    return h;
+                }
+            }
+        }
+    }
+
+    // 4. Covered / offscreen / cloaked / locked window produced a blank frame -> explicit error!
+    const char *label = title[0] ? title : "window";
+    if (locked) {
+        win_set_last_error("Session desktop is locked or disconnected and '%s' produced a blank frame", label);
+    } else if (cloaked != 0) {
+        win_set_last_error("Window '%s' is cloaked (e.g. on another virtual desktop) and produced a blank frame", label);
+    } else if (offscreen) {
+        win_set_last_error("Window '%s' is offscreen and produced a blank frame", label);
+    } else {
+        win_set_last_error("Window '%s' is covered and produced a blank frame (the application likely suspends rendering while occluded)", label);
+    }
+    return 0;
+}
+
+uint64_t rs_capture_window_hwnd(uint64_t hwnd_u64, int32_t include_cursor,
+                                int32_t *out_rect, size_t out_rect_len,
+                                int32_t *out_method, size_t out_method_len) {
+    g_win_last_error[0] = '\0';
+    HWND hwnd = (HWND)(uintptr_t)hwnd_u64;
+    if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
+    if (hwnd == NULL || !IsWindow(hwnd)) {
+        win_set_last_error("Target window handle is invalid or closed");
+        return 0;
+    }
+    if (IsIconic(hwnd)) {
+        if (out_method && out_method_len >= 1) out_method[0] = RS_WIN_ERR_MINIMIZED;
+        win_set_last_error("Target window is minimized and cannot be captured");
+        return 0;
+    }
+
+    // Try warm persistent WGC daemon first (reuses D3D11 device + WinRT factories + cached sessions)
+    uint8_t *d_rgba = NULL;
+    int32_t d_rect[4] = { 0, 0, 0, 0 };
+    uint32_t d_wh[2] = { 0, 0 };
+    int32_t d_method = RS_CAP_METHOD_SCREEN;
+    char d_title[256] = "";
+    char d_err[256] = "";
+    int dr = rs_wgc_daemon_shot_rgba(hwnd, include_cursor, &d_rgba, d_rect, d_wh, &d_method,
+                                     d_title, sizeof(d_title), d_err, sizeof(d_err));
+    if (dr == 1 && d_rgba && d_wh[0] > 0 && d_wh[1] > 0) {
+        g_win_last_method = d_method;
+        if (out_method && out_method_len >= 1) out_method[0] = d_method;
+        if (out_rect && out_rect_len >= 4) {
+            out_rect[0] = d_rect[0]; out_rect[1] = d_rect[1];
+            out_rect[2] = d_rect[2]; out_rect[3] = d_rect[3];
+        }
+        return rs_cap_create_from_rgba(d_wh[0], d_wh[1], d_rgba, d_title);
+    }
+    if (d_rgba) free(d_rgba);
+    if (dr == -1) {
+        if (out_method && out_method_len >= 1) out_method[0] = RS_WIN_ERR_MINIMIZED;
+        win_set_last_error("%s", d_err[0] ? d_err : "Target window is minimized and cannot be captured");
+        return 0;
+    }
+    if (dr == -2) {
+        win_set_last_error("%s", d_err[0] ? d_err : "Window capture produced a blank frame");
+        return 0;
+    }
+
+    return capture_window_hwnd_local(hwnd, include_cursor, out_rect, out_rect_len, out_method, out_method_len);
+}
+
+int32_t rs_shot_window_png(uint64_t hwnd_u64, int32_t include_cursor,
+                           const uint8_t *path_utf8, size_t path_len,
+                           int32_t *out_rect, size_t out_rect_len,
+                           uint32_t *out_wh, size_t out_wh_len,
+                           int32_t *out_method, size_t out_method_len,
+                           uint8_t *out_title, size_t out_title_cap) {
+    g_win_last_error[0] = '\0';
+    HWND hwnd = (HWND)(uintptr_t)hwnd_u64;
+    if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
+    if (hwnd == NULL || !IsWindow(hwnd)) {
+        win_set_last_error("Target window handle is invalid or closed");
+        return 0;
+    }
+    if (IsIconic(hwnd)) {
+        if (out_method && out_method_len >= 1) out_method[0] = RS_WIN_ERR_MINIMIZED;
+        win_set_last_error("Target window is minimized and cannot be captured");
+        return RS_WIN_ERR_MINIMIZED;
+    }
+
+    // 1. Try warm persistent WGC daemon (direct zero-copy PNG write, zero per-call D3D11/WinRT init!)
+    int32_t d_rect[4] = { 0, 0, 0, 0 };
+    uint32_t d_wh[2] = { 0, 0 };
+    int32_t d_method = RS_CAP_METHOD_SCREEN;
+    char d_title[256] = "";
+    char d_err[256] = "";
+    int dr = rs_wgc_daemon_shot_png(hwnd, include_cursor, path_utf8, path_len,
+                                    d_rect, d_wh, &d_method,
+                                    d_title, sizeof(d_title), d_err, sizeof(d_err));
+    if (dr == 1) {
+        g_win_last_method = d_method;
+        if (out_method && out_method_len >= 1) out_method[0] = d_method;
+        if (out_rect && out_rect_len >= 4) {
+            out_rect[0] = d_rect[0]; out_rect[1] = d_rect[1];
+            out_rect[2] = d_rect[2]; out_rect[3] = d_rect[3];
+        }
+        if (out_wh && out_wh_len >= 2) { out_wh[0] = d_wh[0]; out_wh[1] = d_wh[1]; }
+        if (out_title && out_title_cap > 0) {
+            size_t n = strlen(d_title);
+            if (n > out_title_cap) n = out_title_cap;
+            memcpy(out_title, d_title, n);
+            return n > 0 ? (int32_t)n : 1;
+        }
+        return 1;
+    }
+    if (dr == -1) {
+        if (out_method && out_method_len >= 1) out_method[0] = RS_WIN_ERR_MINIMIZED;
+        win_set_last_error("%s", d_err[0] ? d_err : "Target window is minimized and cannot be captured");
+        return RS_WIN_ERR_MINIMIZED;
+    }
+    if (dr == -2) {
+        win_set_last_error("%s", d_err[0] ? d_err : "Window capture produced a blank frame");
+        return 0;
+    }
+
+    // 2. Call 1 (daemon warming asynchronously in background) or REDSHOT_NO_DAEMON=1: local WARP path
+    int32_t method = RS_CAP_METHOD_SCREEN;
+    uint64_t h = capture_window_hwnd_local(hwnd, include_cursor, out_rect, out_rect_len, &method, 1);
+    if (out_method && out_method_len >= 1) out_method[0] = method;
+    if (method == RS_WIN_ERR_MINIMIZED) {
+        if (h != 0) rs_cap_free(h);
+        return RS_WIN_ERR_MINIMIZED;
+    }
+    if (h == 0) return 0;
+
+    uint32_t wh[2] = { 0, 0 };
+    if (!rs_cap_get_dims(h, wh, 2) || wh[0] == 0 || wh[1] == 0) {
+        rs_cap_free(h);
+        return 0;
+    }
+    if (out_wh && out_wh_len >= 2) { out_wh[0] = wh[0]; out_wh[1] = wh[1]; }
+    int32_t tlen = (out_title && out_title_cap > 0) ? rs_cap_get_title(h, out_title, out_title_cap) : 0;
+    int32_t ok = rs_cap_save_png(h, path_utf8, path_len);
+    rs_cap_free(h);
+    if (!ok) {
+        win_set_last_error("Failed to save screenshot PNG");
+        return 0;
+    }
+    return tlen > 0 ? tlen : 1;
 }
 
 uint64_t rs_capture_active_window(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len) {
@@ -989,36 +1262,55 @@ uint64_t rs_capture_active_window(int32_t include_cursor, int32_t *out_rect, siz
 }
 
 uint64_t rs_capture_fullscreen(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len) {
+    g_win_last_error[0] = '\0';
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (vw <= 0 || vh <= 0) return 0;
+    if (vw <= 0 || vh <= 0) {
+        win_set_last_error("Virtual screen has empty dimensions (%dx%d)", vw, vh);
+        return 0;
+    }
 
     uint8_t *bgra = NULL;
     HBITMAP dib = capture_screen_dib(vx, vy, vw, vh, include_cursor, &bgra);
-    if (dib == NULL) return 0;
+    if (dib == NULL) {
+        if (rs_is_session_locked_or_disconnected()) {
+            win_set_last_error("Session desktop is locked or disconnected; fullscreen capture unavailable");
+        }
+        return 0;
+    }
 
     uint64_t h = make_capture_from_bgra_crop(bgra, vw, vh, 0, 0, vw, vh, "Desktop");
     DeleteObject(dib);
-    if (h != 0 && out_rect != NULL && out_rect_len >= 4) {
-        out_rect[0] = vx; out_rect[1] = vy; out_rect[2] = vw; out_rect[3] = vh;
+    if (h != 0) {
+        g_win_last_method = RS_CAP_METHOD_SCREEN;
+        if (out_rect != NULL && out_rect_len >= 4) {
+            out_rect[0] = vx; out_rect[1] = vy; out_rect[2] = vw; out_rect[3] = vh;
+        }
     }
     return h;
 }
 
 uint64_t rs_capture_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t include_cursor) {
+    g_win_last_error[0] = '\0';
     if (w <= 0 || h <= 0) return 0;
     uint8_t *bgra = NULL;
     HBITMAP dib = capture_screen_dib(x, y, w, h, include_cursor, &bgra);
-    if (dib == NULL) return 0;
+    if (dib == NULL) {
+        if (rs_is_session_locked_or_disconnected()) {
+            win_set_last_error("Session desktop is locked or disconnected; screen rect capture unavailable");
+        }
+        return 0;
+    }
     uint64_t cap = make_capture_from_bgra_crop(bgra, w, h, 0, 0, w, h, "Region");
     DeleteObject(dib);
+    if (cap != 0) g_win_last_method = RS_CAP_METHOD_SCREEN;
     return cap;
 }
 
 // ============================================================================
-// Window Discovery by Title Substring & Window Listing (for Agent / CLI Use)
+// Window Discovery by Title Substring / Hex HWND & Window Listing (Agent / CLI)
 // ============================================================================
 static int wcs_contains_ci(const wchar_t *hay, const wchar_t *needle) {
     if (!hay || !needle || !needle[0]) return 0;
@@ -1035,7 +1327,11 @@ static int get_window_unclamped_bounds(HWND hwnd, RECT *out_r) {
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return 0;
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked != 0) {
-        return 0;
+        // Allow genuine top-level windows on another Virtual Desktop (DWM_CLOAKED_SHELL == 2),
+        // while filtering out suspended/hidden UWP background apps (DWM_CLOAKED_APP/INHERITED).
+        if (cloaked != 2 || !is_window_on_other_virtual_desktop(hwnd)) {
+            return 0;
+        }
     }
     RECT r;
     if (!rs_get_window_frame_rect(hwnd, &r, NULL)) return 0;
@@ -1104,10 +1400,20 @@ static BOOL CALLBACK enum_find_win_cb(HWND hwnd, LPARAM lp) {
     return FALSE; // Stop at top-most non-minimized matching window in Z-order
 }
 
+static int parse_hex_hwnd_w(const wchar_t *s, HWND *out_hwnd) {
+    if (!s || s[0] != L'0' || (s[1] != L'x' && s[1] != L'X') || s[2] == L'\0') return 0;
+    wchar_t *end = NULL;
+    unsigned long long v = wcstoull(s + 2, &end, 16);
+    if (!end || *end != L'\0' || v == 0ULL) return 0;
+    if (out_hwnd) *out_hwnd = (HWND)(uintptr_t)v;
+    return 1;
+}
+
 int32_t rs_find_window_target(const uint8_t *query_utf8, size_t query_len,
                               int32_t *out_rect, size_t out_rect_len,
                               uint64_t *out_hwnd, size_t out_hwnd_len,
                               uint8_t *out_title, size_t out_title_cap) {
+    g_win_last_error[0] = '\0';
     if (!query_utf8 || query_len == 0 || !out_rect || out_rect_len < 4) return 0;
     if (out_hwnd && out_hwnd_len >= 1) out_hwnd[0] = 0;
 
@@ -1116,6 +1422,40 @@ int32_t rs_find_window_target(const uint8_t *query_utf8, size_t query_len,
     int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)query_utf8, (int)query_len, ctx.query, 255);
     if (wn <= 0) return 0;
     ctx.query[wn] = L'\0';
+
+    // Direct hex HWND lookup (e.g. --shot-window 0x1a042c) — works even for DWM-cloaked windows!
+    HWND direct_hwnd = NULL;
+    if (parse_hex_hwnd_w(ctx.query, &direct_hwnd)) {
+        if (!IsWindow(direct_hwnd)) {
+            win_set_last_error("Window handle 0x%llx does not exist", (unsigned long long)(uintptr_t)direct_hwnd);
+            return 0;
+        }
+        wchar_t wt[256] = L"";
+        GetWindowTextW(direct_hwnd, wt, 256);
+        if (wt[0] == L'\0') wcsncpy(wt, ctx.query, 255);
+        if (IsIconic(direct_hwnd)) {
+            out_rect[0] = 0; out_rect[1] = 0; out_rect[2] = 0; out_rect[3] = 0;
+            if (out_hwnd && out_hwnd_len >= 1) out_hwnd[0] = (uint64_t)(uintptr_t)direct_hwnd;
+            if (out_title && out_title_cap > 0) {
+                int n = WideCharToMultiByte(CP_UTF8, 0, wt, -1, (char *)out_title, (int)out_title_cap, NULL, NULL);
+                return (n > 1) ? -(n - 1) : -1;
+            }
+            return -1;
+        }
+        RECT r;
+        if (!rs_get_window_frame_rect(direct_hwnd, &r, NULL)) {
+            win_set_last_error("Window 0x%llx has empty bounds", (unsigned long long)(uintptr_t)direct_hwnd);
+            return 0;
+        }
+        out_rect[0] = r.left; out_rect[1] = r.top;
+        out_rect[2] = r.right - r.left; out_rect[3] = r.bottom - r.top;
+        if (out_hwnd && out_hwnd_len >= 1) out_hwnd[0] = (uint64_t)(uintptr_t)direct_hwnd;
+        if (out_title && out_title_cap > 0) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, wt, -1, (char *)out_title, (int)out_title_cap, NULL, NULL);
+            return (n > 1) ? (n - 1) : 1;
+        }
+        return 1;
+    }
 
     EnumWindows(enum_find_win_cb, (LPARAM)&ctx);
     if (ctx.found) {

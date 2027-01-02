@@ -322,6 +322,13 @@ test "pure blood png jpeg bmp and win32 dib encoding roundtrip" {
     let dib: Vec<u8> = encode_win32_dib_bytes(32u32, 24u32, px.view_of())
     assert(dib.len() == 40u64 + 32u64 * 24u64 * 4u64)
     assert(dib[0u64] == 40u8)
+
+    let px_owned: Vec<u8> = make_checker_rgba(32u32, 24u32)
+    let png_owned_opt: Option<Vec<u8>> = encode_image_bytes_owned(32u32, 24u32, move px_owned, .Png, 92u32)
+    assert(png_owned_opt is .Some(_))
+    if png_owned_opt is .Some(po) {
+        assert(po.len() > 24u64 && po[0u64] == 137u8 && po[1u64] == 80u8)
+    }
 }
 
 test "legacy config json decodes with defaults for new fields" {

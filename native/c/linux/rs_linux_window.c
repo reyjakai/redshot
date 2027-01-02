@@ -104,7 +104,7 @@ int32_t rs_win_open(int32_t x, int32_t y, int32_t w, int32_t h,
             memset(&g_win, 0, sizeof(g_win));
             return 0;
         }
-        g_win.dpy = x11->XOpenDisplay(NULL);
+        g_win.dpy = rs_x11_open_display();
         if (!g_win.dpy) {
             memset(&g_win, 0, sizeof(g_win));
             return 0;
