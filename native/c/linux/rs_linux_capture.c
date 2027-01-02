@@ -1,5 +1,9 @@
-// rs_linux_capture.c — Native Linux X11 + Wayland (grim/slurp) screen capture,
-// interactive frozen-screen crimson crosshair overlay, post-capture popup menu, and Pin-to-Screen.
+// rs_linux_capture.c — Native Linux X11 screen capture with frozen overlay, 8x pixel loupe,
+// #RRGGBB hex eyedropper (C), hover window snap (Space/click), arrow-key pixel nudge,
+// honest benchmarking, and cursor-positioned opacity-adjustable Pin-to-Screen.
+
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 
 #include "rs_native.h"
 #include "rs_linux_x11.h"
@@ -29,8 +33,28 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+void rs_sleep_ms(uint32_t ms) {
+    if (ms > 0) usleep((useconds_t)ms * 1000u);
+}
+
 void rs_init_dpi_awareness(void) {
     (void)rs_x11_api();
+}
+
+static unsigned int mask_shift(unsigned long mask) {
+    if (mask == 0) return 0;
+    unsigned int s = 0;
+    while ((mask & 1UL) == 0UL) { mask >>= 1; s++; }
+    return s;
+}
+
+static uint8_t mask_extract_u8(unsigned long px, unsigned long mask, unsigned int shift) {
+    if (mask == 0) return 0;
+    unsigned long max_v = mask >> shift;
+    unsigned long v = (px & mask) >> shift;
+    if (max_v == 255UL) return (uint8_t)v;
+    if (max_v == 0UL) return 0;
+    return (uint8_t)((v * 255UL) / max_v);
 }
 
 static RsCapture *cap_alloc(uint32_t w, uint32_t h, const char *title) {
@@ -81,8 +105,121 @@ void rs_cap_free(uint64_t handle) {
 }
 
 // ============================================================================
-// X11 Direct Root Capture (XGetImage) — Wayland grim/slurp & headless fallback live in Blood!
+// Minimal 5x7 Pixel Font for X11 Overlay Dimension Pill & Hex Eyedropper Readout
 // ============================================================================
+static uint8_t ov_glyph_row(char ch, int row) {
+    char c = (ch >= 'a' && ch <= 'z') ? (char)(ch - 32) : ch;
+    switch (c) {
+    case '0': return (row == 0 || row == 6) ? 14 : (row == 2 ? 19 : (row == 3 ? 21 : (row == 4 ? 25 : 17)));
+    case '1': return (row == 0) ? 4 : (row == 1 ? 12 : (row == 6 ? 14 : 4));
+    case '2': return (row == 0) ? 14 : (row == 1 ? 17 : (row == 2 ? 1 : (row == 3 ? 6 : (row == 4 ? 8 : (row == 5 ? 16 : 31)))));
+    case '3': return (row == 0 || row == 6) ? 14 : (row == 3 ? 6 : ((row == 1 || row == 5) ? 17 : 1));
+    case '4': return (row == 0) ? 2 : (row == 1 ? 6 : (row == 2 ? 10 : (row == 3 ? 18 : (row == 4 ? 31 : 2))));
+    case '5': return (row == 0) ? 31 : (row == 1 ? 16 : (row == 2 ? 30 : ((row == 3 || row == 4) ? 1 : (row == 5 ? 17 : 14))));
+    case '6': return (row == 0) ? 6 : (row == 1 ? 8 : (row == 2 ? 16 : (row == 3 ? 30 : ((row == 4 || row == 5) ? 17 : 14))));
+    case '7': return (row == 0) ? 31 : (row == 1 ? 1 : (row == 2 ? 2 : (row == 3 ? 4 : 8)));
+    case '8': return (row == 0 || row == 3 || row == 6) ? 14 : 17;
+    case '9': return (row == 0 || row == 3) ? 14 : ((row == 1 || row == 2) ? 17 : (row == 4 ? 1 : (row == 5 ? 2 : 12)));
+    case 'A': return (row == 0) ? 14 : (row == 3 ? 31 : 17);
+    case 'B': return (row == 0 || row == 3 || row == 6) ? 30 : 17;
+    case 'C': return (row == 0 || row == 6) ? 14 : ((row == 1 || row == 5) ? 17 : 16);
+    case 'D': return (row == 0 || row == 6) ? 28 : ((row == 1 || row == 5) ? 18 : 17);
+    case 'E': return (row == 0 || row == 6) ? 31 : (row == 3 ? 30 : 16);
+    case 'F': return (row == 0) ? 31 : (row == 3 ? 30 : 16);
+    case 'H': return (row == 3) ? 31 : 17;
+    case 'X': return (row == 0 || row == 1 || row == 5 || row == 6) ? 17 : ((row == 2 || row == 4) ? 10 : 4);
+    case '#': return (row == 1 || row == 5) ? 31 : 10;
+    case ',': return (row == 5) ? 4 : (row == 6 ? 8 : 0);
+    case '[': return (row == 0 || row == 6) ? 14 : 8;
+    case ']': return (row == 0 || row == 6) ? 14 : 2;
+    default:  return 0;
+    }
+}
+
+static void ov_fill_rect(uint32_t *fb, int fw, int fh, int x, int y, int w, int h, uint32_t col) {
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = (x + w > fw) ? fw : (x + w), y1 = (y + h > fh) ? fh : (y + h);
+    for (int py = y0; py < y1; py++) {
+        uint32_t *row = fb + (size_t)py * (size_t)fw;
+        for (int px = x0; px < x1; px++) row[px] = col;
+    }
+}
+
+static void ov_stroke_rect(uint32_t *fb, int fw, int fh, int x, int y, int w, int h, int t, uint32_t col) {
+    ov_fill_rect(fb, fw, fh, x, y, w, t, col);
+    ov_fill_rect(fb, fw, fh, x, y + h - t, w, t, col);
+    ov_fill_rect(fb, fw, fh, x, y, t, h, col);
+    ov_fill_rect(fb, fw, fh, x + w - t, y, t, h, col);
+}
+
+static void ov_draw_text(uint32_t *fb, int fw, int fh, int x, int y, const char *s, int sc, uint32_t col) {
+    int cx = x;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        for (int r = 0; r < 7; r++) {
+            uint8_t bits = ov_glyph_row(s[i], r);
+            for (int b = 0; b < 5; b++) {
+                if (bits & (1u << (4 - b))) {
+                    ov_fill_rect(fb, fw, fh, cx + b * sc, y + r * sc, sc, sc, col);
+                }
+            }
+        }
+        cx += 6 * sc;
+    }
+}
+
+static void copy_hex_x11_cmd(const char *hex) {
+    if (!hex || !hex[0]) return;
+    FILE *p = popen("xclip -selection clipboard 2>/dev/null || xsel --clipboard --input 2>/dev/null || wl-copy 2>/dev/null", "w");
+    if (p) {
+        fwrite(hex, 1, strlen(hex), p);
+        pclose(p);
+    }
+}
+
+// ============================================================================
+// X11 Direct Root Capture (XGetImage)
+// ============================================================================
+
+static RsCapture *capture_x11_drawable(RsX11Api *x11, RsDisplay *dpy, RsWindow drawable,
+                                       int x, int y, int w, int h, const char *title) {
+    if (w <= 0 || h <= 0) return NULL;
+    rs_x11_err_reset();
+    RsXImage *xi = x11->XGetImage(dpy, drawable, x, y, (unsigned int)w, (unsigned int)h, RS_X_ALLPLANES, RS_X_ZPIXMAP);
+    if (!xi || rs_x11_err_seen()) {
+        if (xi && xi->f.destroy_image) xi->f.destroy_image(xi);
+        return NULL;
+    }
+
+    RsCapture *c = cap_alloc((uint32_t)w, (uint32_t)h, title);
+    if (c) {
+        if (xi->bits_per_pixel == 32 && xi->red_mask == 0xff0000UL && xi->green_mask == 0x00ff00UL && xi->blue_mask == 0x0000ffUL) {
+            for (int row = 0; row < h; row++) {
+                const uint32_t *src = (const uint32_t *)(xi->data + (size_t)row * (size_t)xi->bytes_per_line);
+                uint32_t *dst = (uint32_t *)(c->rgba + (size_t)row * (size_t)w * 4);
+                for (int col = 0; col < w; col++) {
+                    uint32_t p = src[col];
+                    dst[col] = 0xFF000000u | ((p & 0x000000FFu) << 16) | (p & 0x0000FF00u) | ((p & 0x00FF0000u) >> 16);
+                }
+            }
+        } else {
+            unsigned int rsh = mask_shift(xi->red_mask);
+            unsigned int gsh = mask_shift(xi->green_mask);
+            unsigned int bsh = mask_shift(xi->blue_mask);
+            for (int row = 0; row < h; row++) {
+                for (int col = 0; col < w; col++) {
+                    unsigned long px = xi->f.get_pixel(xi, col, row);
+                    size_t idx = ((size_t)row * (size_t)w + (size_t)col) * 4;
+                    c->rgba[idx + 0] = mask_extract_u8(px, xi->red_mask, rsh);
+                    c->rgba[idx + 1] = mask_extract_u8(px, xi->green_mask, gsh);
+                    c->rgba[idx + 2] = mask_extract_u8(px, xi->blue_mask, bsh);
+                    c->rgba[idx + 3] = 255;
+                }
+            }
+        }
+    }
+    if (xi->f.destroy_image) xi->f.destroy_image(xi);
+    return c;
+}
 
 static RsCapture *capture_x11_rect(int x, int y, int w, int h, const char *title) {
     RsX11Api *x11 = rs_x11_api();
@@ -101,39 +238,7 @@ static RsCapture *capture_x11_rect(int x, int y, int w, int h, const char *title
     if (y + h > sh) h = sh - y;
     if (w <= 0 || h <= 0) { x11->XCloseDisplay(dpy); return NULL; }
 
-    rs_x11_err_reset();
-    RsXImage *xi = x11->XGetImage(dpy, root, x, y, (unsigned int)w, (unsigned int)h, RS_X_ALLPLANES, RS_X_ZPIXMAP);
-    if (!xi || rs_x11_err_seen()) {
-        if (xi && xi->f.destroy_image) xi->f.destroy_image(xi);
-        x11->XCloseDisplay(dpy);
-        return NULL;
-    }
-
-    RsCapture *c = cap_alloc((uint32_t)w, (uint32_t)h, title);
-    if (c) {
-        if (xi->bits_per_pixel == 32 && xi->red_mask == 0xff0000UL && xi->green_mask == 0x00ff00UL && xi->blue_mask == 0x0000ffUL) {
-            for (int row = 0; row < h; row++) {
-                const uint32_t *src = (const uint32_t *)(xi->data + (size_t)row * (size_t)xi->bytes_per_line);
-                uint32_t *dst = (uint32_t *)(c->rgba + (size_t)row * (size_t)w * 4);
-                for (int col = 0; col < w; col++) {
-                    uint32_t p = src[col];
-                    dst[col] = 0xFF000000u | ((p & 0x000000FFu) << 16) | (p & 0x0000FF00u) | ((p & 0x00FF0000u) >> 16);
-                }
-            }
-        } else {
-            for (int row = 0; row < h; row++) {
-                for (int col = 0; col < w; col++) {
-                    unsigned long px = xi->f.get_pixel(xi, col, row);
-                    size_t idx = ((size_t)row * (size_t)w + (size_t)col) * 4;
-                    c->rgba[idx + 0] = (uint8_t)((px & xi->red_mask) >> 16);
-                    c->rgba[idx + 1] = (uint8_t)((px & xi->green_mask) >> 8);
-                    c->rgba[idx + 2] = (uint8_t)(px & xi->blue_mask);
-                    c->rgba[idx + 3] = 255;
-                }
-            }
-        }
-    }
-    if (xi->f.destroy_image) xi->f.destroy_image(xi);
+    RsCapture *c = capture_x11_drawable(x11, dpy, root, x, y, w, h, title);
     x11->XCloseDisplay(dpy);
     return c;
 }
@@ -148,7 +253,37 @@ uint64_t rs_capture_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t inc
 uint64_t rs_capture_fullscreen(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len) {
     (void)include_cursor;
     RsCapture *c = capture_x11_rect(0, 0, 0, 0, "FullScreen");
-    if (!c) return 0;
+    if (!c) {
+        // XWayland / WSLg fallback: root XGetImage often returns BadMatch; capture active client window directly!
+        RsX11Api *x11 = rs_x11_api();
+        if (x11 && x11->loaded) {
+            RsDisplay *dpy = x11->XOpenDisplay(NULL);
+            if (dpy) {
+                int scr = x11->XDefaultScreen(dpy);
+                RsWindow root = x11->XRootWindow(dpy, scr);
+                RsAtom net_active = x11->XInternAtom(dpy, "_NET_ACTIVE_WINDOW", 0);
+                RsAtom actual_type = 0;
+                int actual_fmt = 0;
+                unsigned long nitems = 0, bytes_after = 0;
+                unsigned char *prop = NULL;
+                RsWindow active = 0;
+                if (x11->XGetWindowProperty(dpy, root, net_active, 0, 1, 0, 0,
+                                            &actual_type, &actual_fmt, &nitems, &bytes_after, &prop) == 0 && prop) {
+                    if (nitems >= 1) active = *(RsWindow *)prop;
+                    x11->XFree(prop);
+                }
+                if (active != 0 && active != root) {
+                    RsXWindowAttributes wa;
+                    if (x11->XGetWindowAttributes(dpy, active, &wa) && wa.map_state == 2 &&
+                        wa.width >= 16 && wa.height >= 16) {
+                        c = capture_x11_drawable(x11, dpy, active, 0, 0, wa.width, wa.height, "FullScreen");
+                    }
+                }
+                x11->XCloseDisplay(dpy);
+            }
+        }
+        if (!c) return 0;
+    }
     if (out_rect && out_rect_len >= 4) {
         out_rect[0] = 0; out_rect[1] = 0; out_rect[2] = (int32_t)c->w; out_rect[3] = (int32_t)c->h;
     }
@@ -180,11 +315,17 @@ uint64_t rs_capture_active_window(int32_t include_cursor, int32_t *out_rect, siz
                 if (x11->XGetWindowAttributes(dpy, active, &wa) &&
                     x11->XTranslateCoordinates(dpy, active, root, 0, 0, &rx, &ry, &child) &&
                     wa.width >= 16 && wa.height >= 16) {
-                    x11->XCloseDisplay(dpy);
                     if (out_rect && out_rect_len >= 4) {
                         out_rect[0] = rx; out_rect[1] = ry; out_rect[2] = wa.width; out_rect[3] = wa.height;
                     }
-                    return rs_capture_rect(rx, ry, wa.width, wa.height, include_cursor);
+                    // Try root capture first (includes composited shadows); fall back to direct client drawable (XWayland/WSLg!)
+                    RsCapture *c = capture_x11_drawable(x11, dpy, root, rx, ry, wa.width, wa.height, "Window");
+                    if (!c && wa.map_state == 2) {
+                        c = capture_x11_drawable(x11, dpy, active, 0, 0, wa.width, wa.height, "Window");
+                    }
+                    x11->XCloseDisplay(dpy);
+                    if (c) return (uint64_t)(uintptr_t)c;
+                    return 0;
                 }
             }
             x11->XCloseDisplay(dpy);
@@ -194,7 +335,192 @@ uint64_t rs_capture_active_window(int32_t include_cursor, int32_t *out_rect, siz
 }
 
 // ============================================================================
-// Interactive Frozen-Screen Region Capture (X11 overlay or Wayland slurp+grim)
+// X11 Window Hover List Snapshot (for Hover Window Snap!)
+// ============================================================================
+typedef struct {
+    int x, y, w, h;
+} XWinRect;
+
+static int snapshot_x11_windows(RsX11Api *x11, RsDisplay *dpy, RsWindow root, XWinRect *out, int cap) {
+    RsAtom stacking = x11->XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", 0);
+    RsAtom actual_type = 0;
+    int actual_fmt = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char *prop = NULL;
+    if (x11->XGetWindowProperty(dpy, root, stacking, 0, 256, 0, 0,
+                                &actual_type, &actual_fmt, &nitems, &bytes_after, &prop) != 0 || !prop) {
+        return 0;
+    }
+    RsWindow *wins = (RsWindow *)prop;
+    int count = 0;
+    // Stacking order is bottom-to-top, so iterate from top-most down!
+    for (long i = (long)nitems - 1; i >= 0 && count < cap; i--) {
+        RsXWindowAttributes wa;
+        int rx = 0, ry = 0;
+        RsWindow child = 0;
+        rs_x11_err_reset();
+        if (x11->XGetWindowAttributes(dpy, wins[i], &wa) && !rs_x11_err_seen() &&
+            wa.map_state == 2 /* IsViewable */ && wa.width >= 24 && wa.height >= 24 &&
+            x11->XTranslateCoordinates(dpy, wins[i], root, 0, 0, &rx, &ry, &child)) {
+            out[count].x = rx;
+            out[count].y = ry;
+            out[count].w = wa.width;
+            out[count].h = wa.height;
+            count++;
+        }
+    }
+    x11->XFree(prop);
+    return count;
+}
+
+static int str_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    size_t hlen = strlen(hay);
+    if (nlen > hlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        size_t j = 0;
+        for (; j < nlen; j++) {
+            unsigned char a = (unsigned char)hay[i + j];
+            unsigned char b = (unsigned char)needle[j];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + 32);
+            if (a != b) break;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int get_x11_win_title(RsX11Api *x11, RsDisplay *dpy, RsWindow win, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    RsAtom net_wm_name = x11->XInternAtom(dpy, "_NET_WM_NAME", 0);
+    RsAtom wm_name     = x11->XInternAtom(dpy, "WM_NAME", 0);
+    RsAtom utf8_str    = x11->XInternAtom(dpy, "UTF8_STRING", 0);
+    RsAtom props[2]    = { net_wm_name, wm_name };
+    for (int pi = 0; pi < 2; pi++) {
+        RsAtom actual_type = 0;
+        int actual_fmt = 0;
+        unsigned long nitems = 0, bytes_after = 0;
+        unsigned char *prop = NULL;
+        rs_x11_err_reset();
+        if (x11->XGetWindowProperty(dpy, win, props[pi], 0, 128, 0, pi == 0 ? utf8_str : 0,
+                                    &actual_type, &actual_fmt, &nitems, &bytes_after, &prop) == 0 && prop) {
+            if (nitems > 0 && actual_fmt == 8) {
+                size_t n = nitems < cap - 1 ? (size_t)nitems : cap - 1;
+                memcpy(out, prop, n);
+                out[n] = '\0';
+                x11->XFree(prop);
+                return (int)n;
+            }
+            x11->XFree(prop);
+        }
+    }
+    return 0;
+}
+
+int32_t rs_find_window_rect(const uint8_t *query_utf8, size_t query_len,
+                            int32_t *out_rect, size_t out_rect_len,
+                            uint8_t *out_title, size_t out_title_cap) {
+    if (!query_utf8 || query_len == 0 || !out_rect || out_rect_len < 4) return 0;
+    char q[256];
+    size_t qn = query_len < sizeof(q) - 1 ? query_len : sizeof(q) - 1;
+    memcpy(q, query_utf8, qn);
+    q[qn] = '\0';
+
+    RsX11Api *x11 = rs_x11_api();
+    if (!x11 || !x11->loaded) return 0;
+    RsDisplay *dpy = x11->XOpenDisplay(NULL);
+    if (!dpy) return 0;
+    int scr = x11->XDefaultScreen(dpy);
+    RsWindow root = x11->XRootWindow(dpy, scr);
+
+    RsAtom stacking = x11->XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", 0);
+    RsAtom actual_type = 0;
+    int actual_fmt = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char *prop = NULL;
+    int32_t matched = 0;
+    if (x11->XGetWindowProperty(dpy, root, stacking, 0, 256, 0, 0,
+                                &actual_type, &actual_fmt, &nitems, &bytes_after, &prop) == 0 && prop) {
+        RsWindow *wins = (RsWindow *)prop;
+        for (long i = (long)nitems - 1; i >= 0; i--) {
+            char title[256];
+            int tlen = get_x11_win_title(x11, dpy, wins[i], title, sizeof(title));
+            if (tlen <= 0 || !str_contains_ci(title, q)) continue;
+            RsXWindowAttributes wa;
+            int rx = 0, ry = 0;
+            RsWindow child = 0;
+            rs_x11_err_reset();
+            if (x11->XGetWindowAttributes(dpy, wins[i], &wa) && !rs_x11_err_seen() &&
+                wa.map_state == 2 && wa.width >= 32 && wa.height >= 32 &&
+                x11->XTranslateCoordinates(dpy, wins[i], root, 0, 0, &rx, &ry, &child)) {
+                out_rect[0] = rx; out_rect[1] = ry; out_rect[2] = wa.width; out_rect[3] = wa.height;
+                if (out_title && out_title_cap > 0) {
+                    size_t cn = (size_t)tlen < out_title_cap ? (size_t)tlen : out_title_cap;
+                    memcpy(out_title, title, cn);
+                    matched = (int32_t)cn;
+                } else {
+                    matched = 1;
+                }
+                break;
+            }
+        }
+        x11->XFree(prop);
+    }
+    x11->XCloseDisplay(dpy);
+    return matched;
+}
+
+int32_t rs_list_windows(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) return 0;
+    RsX11Api *x11 = rs_x11_api();
+    if (!x11 || !x11->loaded) return 0;
+    RsDisplay *dpy = x11->XOpenDisplay(NULL);
+    if (!dpy) return 0;
+    int scr = x11->XDefaultScreen(dpy);
+    RsWindow root = x11->XRootWindow(dpy, scr);
+
+    RsAtom stacking = x11->XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", 0);
+    RsAtom actual_type = 0;
+    int actual_fmt = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char *prop = NULL;
+    size_t len = 0;
+    if (x11->XGetWindowProperty(dpy, root, stacking, 0, 256, 0, 0,
+                                &actual_type, &actual_fmt, &nitems, &bytes_after, &prop) == 0 && prop) {
+        RsWindow *wins = (RsWindow *)prop;
+        for (long i = (long)nitems - 1; i >= 0; i--) {
+            char title[256];
+            int tlen = get_x11_win_title(x11, dpy, wins[i], title, sizeof(title));
+            if (tlen <= 0) continue;
+            RsXWindowAttributes wa;
+            int rx = 0, ry = 0;
+            RsWindow child = 0;
+            rs_x11_err_reset();
+            if (x11->XGetWindowAttributes(dpy, wins[i], &wa) && !rs_x11_err_seen() &&
+                wa.map_state == 2 && wa.width >= 32 && wa.height >= 32 &&
+                x11->XTranslateCoordinates(dpy, wins[i], root, 0, 0, &rx, &ry, &child)) {
+                for (int k = 0; title[k] != '\0'; k++) {
+                    if (title[k] == '\t' || title[k] == '\r' || title[k] == '\n') title[k] = ' ';
+                }
+                char line[384];
+                int ln = snprintf(line, sizeof(line), "%d,%d,%d,%d\t%s\n", rx, ry, wa.width, wa.height, title);
+                if (ln > 0 && len + (size_t)ln < out_cap) {
+                    memcpy(out_buf + len, line, (size_t)ln);
+                    len += (size_t)ln;
+                }
+            }
+        }
+        x11->XFree(prop);
+    }
+    x11->XCloseDisplay(dpy);
+    return (int32_t)len;
+}
+
+// ============================================================================
+// Interactive Frozen-Screen Region Capture (X11 + 8x Loupe + Eyedropper + Snap)
 // ============================================================================
 
 uint64_t rs_capture_region_interactive(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len) {
@@ -207,6 +533,9 @@ uint64_t rs_capture_region_interactive(int32_t include_cursor, int32_t *out_rect
     RsWindow root = x11->XRootWindow(dpy, scr);
     int sw = x11->XDisplayWidth(dpy, scr);
     int sh = x11->XDisplayHeight(dpy, scr);
+
+    XWinRect xwins[64];
+    int n_xwins = snapshot_x11_windows(x11, dpy, root, xwins, 64);
 
     RsCapture *full = capture_x11_rect(0, 0, sw, sh, "Region");
     if (!full) { x11->XCloseDisplay(dpy); return 0; }
@@ -256,36 +585,105 @@ uint64_t rs_capture_region_interactive(int32_t include_cursor, int32_t *out_rect
 
     int dragging = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0, accepted = 0, done = 0;
     int dirty = 1;
+    int hover_idx = -1;
 
     while (!done) {
-        if (dirty && ximg) {
-            memcpy(frame, dimmed, npx * 4);
-            if (dragging) {
-                int lx = x0 < x1 ? x0 : x1, rx2 = x0 > x1 ? x0 : x1;
-                int ty = y0 < y1 ? y0 : y1, by = y0 > y1 ? y0 : y1;
-                if (lx < 0) lx = 0; if (ty < 0) ty = 0;
-                if (rx2 > sw) rx2 = sw; if (by > sh) by = sh;
-                for (int y = ty; y < by; y++) {
-                    memcpy(frame + (size_t)y * (size_t)sw + lx, bright + (size_t)y * (size_t)sw + lx, (size_t)(rx2 - lx) * 4);
-                }
-                uint32_t red = 0xFFF5163Au;
-                for (int x = lx; x < rx2; x++) {
-                    if (ty < sh) frame[(size_t)ty * (size_t)sw + x] = red;
-                    if (by > 0 && by - 1 < sh) frame[(size_t)(by - 1) * (size_t)sw + x] = red;
-                }
-                for (int y = ty; y < by; y++) {
-                    if (lx < sw) frame[(size_t)y * (size_t)sw + lx] = red;
-                    if (rx2 > 0 && rx2 - 1 < sw) frame[(size_t)y * (size_t)sw + (rx2 - 1)] = red;
+        hover_idx = -1;
+        if (!dragging) {
+            for (int i = 0; i < n_xwins; i++) {
+                if (mx >= xwins[i].x && mx < xwins[i].x + xwins[i].w &&
+                    my >= xwins[i].y && my < xwins[i].y + xwins[i].h) {
+                    hover_idx = i;
+                    break;
                 }
             }
+        }
+
+        if (dirty && ximg) {
+            memcpy(frame, dimmed, npx * 4);
+            int sel_l = 0, sel_t = 0, sel_r = 0, sel_b = 0, has_sel = 0;
+            if (dragging) {
+                sel_l = x0 < x1 ? x0 : x1; sel_r = x0 > x1 ? x0 : x1;
+                sel_t = y0 < y1 ? y0 : y1; sel_b = y0 > y1 ? y0 : y1;
+                if (sel_r - sel_l >= 2 && sel_b - sel_t >= 2) has_sel = 1;
+            } else if (hover_idx >= 0) {
+                sel_l = xwins[hover_idx].x;
+                sel_t = xwins[hover_idx].y;
+                sel_r = sel_l + xwins[hover_idx].w;
+                sel_b = sel_t + xwins[hover_idx].h;
+                has_sel = 1;
+            }
+            if (has_sel) {
+                if (sel_l < 0) sel_l = 0;
+                if (sel_t < 0) sel_t = 0;
+                if (sel_r > sw) sel_r = sw;
+                if (sel_b > sh) sel_b = sh;
+                for (int y = sel_t; y < sel_b; y++) {
+                    memcpy(frame + (size_t)y * (size_t)sw + sel_l,
+                           bright + (size_t)y * (size_t)sw + sel_l,
+                           (size_t)(sel_r - sel_l) * 4);
+                }
+                ov_stroke_rect(frame, sw, sh, sel_l, sel_t, sel_r - sel_l, sel_b - sel_t, 2,
+                               dragging ? 0xFFF5163Au : 0xFFFF5A73u);
+                char dim_s[48];
+                snprintf(dim_s, sizeof(dim_s), "%d X %d", sel_r - sel_l, sel_b - sel_t);
+                int pw = (int)strlen(dim_s) * 12 + 16;
+                int ph = 24;
+                int px = sel_l, py = sel_t - ph - 6;
+                if (py < 6) py = sel_t + 6;
+                if (px + pw > sw - 6) px = sw - pw - 6;
+                ov_fill_rect(frame, sw, sh, px, py, pw, ph, 0xFF0E0E14u);
+                ov_stroke_rect(frame, sw, sh, px, py, pw, ph, 1, 0xFFF5163Au);
+                ov_draw_text(frame, sw, sh, px + 8, py + 5, dim_s, 2, 0xFFF8F8FCu);
+            }
+
             // Crimson crosshair lines
-            uint32_t ch_col = 0xFFF5163Au;
+            uint32_t ch_col = 0xFFE62044u;
             if (my >= 0 && my < sh) {
                 for (int x = 0; x < sw; x++) frame[(size_t)my * (size_t)sw + x] = ch_col;
             }
             if (mx >= 0 && mx < sw) {
                 for (int y = 0; y < sh; y++) frame[(size_t)y * (size_t)sw + mx] = ch_col;
             }
+
+            // 8x Pixel Magnifier Loupe + #RRGGBB Hex Readout
+            const int zoom = 8, sample_n = 17, loupe_sz = sample_n * zoom, info_h = 44;
+            const int box_w = loupe_sz + 12, box_h = loupe_sz + info_h + 8;
+            int lx = mx + 24, ly = my + 24;
+            if (lx + box_w > sw - 8) lx = mx - box_w - 24;
+            if (ly + box_h > sh - 8) ly = my - box_h - 24;
+            if (lx < 6) lx = 6;
+            if (ly < 6) ly = 6;
+
+            ov_fill_rect(frame, sw, sh, lx, ly, box_w, box_h, 0xFF0C0C12u);
+            ov_stroke_rect(frame, sw, sh, lx, ly, box_w, box_h, 1, 0xFFF5163Au);
+            for (int sy = 0; sy < sample_n; sy++) {
+                int src_y = my - sample_n / 2 + sy;
+                for (int sx = 0; sx < sample_n; sx++) {
+                    int src_x = mx - sample_n / 2 + sx;
+                    uint32_t cpx = 0xFF000000u;
+                    if (src_x >= 0 && src_x < sw && src_y >= 0 && src_y < sh) {
+                        cpx = bright[(size_t)src_y * (size_t)sw + (size_t)src_x];
+                    }
+                    ov_fill_rect(frame, sw, sh, lx + 6 + sx * zoom, ly + 4 + sy * zoom, zoom, zoom, cpx);
+                }
+            }
+            int rcx = lx + 6 + (sample_n / 2) * zoom;
+            int rcy = ly + 4 + (sample_n / 2) * zoom;
+            ov_stroke_rect(frame, sw, sh, rcx - 1, rcy - 1, zoom + 2, zoom + 2, 2, 0xFFF5163Au);
+
+            uint32_t cur_px = (mx >= 0 && mx < sw && my >= 0 && my < sh) ? bright[(size_t)my * (size_t)sw + (size_t)mx] : 0;
+            uint8_t pr = (uint8_t)((cur_px >> 16) & 255u);
+            uint8_t pg = (uint8_t)((cur_px >> 8) & 255u);
+            uint8_t pb = (uint8_t)(cur_px & 255u);
+            ov_fill_rect(frame, sw, sh, lx + 8, ly + loupe_sz + 10, 16, 16, cur_px);
+            char hex_s[32];
+            snprintf(hex_s, sizeof(hex_s), "#%02X%02X%02X", pr, pg, pb);
+            ov_draw_text(frame, sw, sh, lx + 30, ly + loupe_sz + 11, hex_s, 2, 0xFFF2F2F8u);
+            char xy_s[48];
+            snprintf(xy_s, sizeof(xy_s), "%d,%d [C]HEX", mx, my);
+            ov_draw_text(frame, sw, sh, lx + 8, ly + loupe_sz + 32, xy_s, 1, 0xFF9696A8u);
+
             x11->XPutImage(dpy, win, gc, ximg, 0, 0, 0, 0, (unsigned int)sw, (unsigned int)sh);
             x11->XFlush(dpy);
             dirty = 0;
@@ -312,13 +710,50 @@ uint64_t rs_capture_region_interactive(int32_t include_cursor, int32_t *out_rect
                 if (ev.xbutton.keycode_or_button == 1 && dragging) {
                     x1 = ev.xbutton.x; y1 = ev.xbutton.y;
                     dragging = 0;
-                    accepted = 1;
-                    done = 1;
+                    if (abs(x1 - x0) >= 4 && abs(y1 - y0) >= 4) {
+                        accepted = 1;
+                        done = 1;
+                    } else if (hover_idx >= 0) {
+                        x0 = xwins[hover_idx].x;
+                        y0 = xwins[hover_idx].y;
+                        x1 = x0 + xwins[hover_idx].w;
+                        y1 = y0 + xwins[hover_idx].h;
+                        accepted = 1;
+                        done = 1;
+                    }
                     break;
                 }
             } else if (ev.type == RS_X_EV_KEY_PRESS) {
                 RsKeySym ks = x11->XLookupKeysym(&ev.xkey, 0);
                 if (ks == RS_XK_Escape) { done = 1; break; }
+                if (ks == RS_XK_space && hover_idx >= 0 && !dragging) {
+                    x0 = xwins[hover_idx].x;
+                    y0 = xwins[hover_idx].y;
+                    x1 = x0 + xwins[hover_idx].w;
+                    y1 = y0 + xwins[hover_idx].h;
+                    accepted = 1; done = 1; break;
+                }
+                if (ks == 'c' || ks == 'C') {
+                    if (mx >= 0 && mx < sw && my >= 0 && my < sh) {
+                        uint32_t cur_px = bright[(size_t)my * (size_t)sw + (size_t)mx];
+                        char hex_s[16];
+                        snprintf(hex_s, sizeof(hex_s), "#%02X%02X%02X",
+                                 (unsigned)((cur_px >> 16) & 255u),
+                                 (unsigned)((cur_px >> 8) & 255u),
+                                 (unsigned)(cur_px & 255u));
+                        copy_hex_x11_cmd(hex_s);
+                    }
+                    done = 1; break;
+                }
+                if (ks == RS_XK_Left || ks == RS_XK_Right || ks == RS_XK_Up || ks == RS_XK_Down) {
+                    int step = (ev.xkey.state & RS_X_SHIFT_MASK) ? 10 : 1;
+                    int dx = (ks == RS_XK_Right) ? step : ((ks == RS_XK_Left) ? -step : 0);
+                    int dy = (ks == RS_XK_Down) ? step : ((ks == RS_XK_Up) ? -step : 0);
+                    if (x11->XWarpPointer) {
+                        x11->XWarpPointer(dpy, RS_X_NONE, RS_X_NONE, 0, 0, 0, 0, dx, dy);
+                        x11->XFlush(dpy);
+                    }
+                }
             }
         } while (!done && x11->XPending(dpy) > 0 && (x11->XNextEvent(dpy, &ev), 1));
     }
@@ -335,8 +770,10 @@ uint64_t rs_capture_region_interactive(int32_t include_cursor, int32_t *out_rect
     if (!accepted) { rs_cap_free((uint64_t)(uintptr_t)full); return 0; }
     int lx = x0 < x1 ? x0 : x1, rx2 = x0 > x1 ? x0 : x1;
     int ty = y0 < y1 ? y0 : y1, by = y0 > y1 ? y0 : y1;
-    if (lx < 0) lx = 0; if (ty < 0) ty = 0;
-    if (rx2 > sw) rx2 = sw; if (by > sh) by = sh;
+    if (lx < 0) lx = 0;
+    if (ty < 0) ty = 0;
+    if (rx2 > sw) rx2 = sw;
+    if (by > sh) by = sh;
     int rw = rx2 - lx, rh = by - ty;
     if (rw < 4 || rh < 4) { rs_cap_free((uint64_t)(uintptr_t)full); return 0; }
 
@@ -360,20 +797,29 @@ int32_t rs_show_post_capture_menu(int32_t width, int32_t height) {
     return RS_DEST_EDITOR;
 }
 
+int32_t rs_select_region_rect(int32_t *out_rect, size_t out_rect_len) {
+    if (!out_rect || out_rect_len < 4) return 0;
+    uint64_t h = rs_capture_region_interactive(0, out_rect, out_rect_len);
+    if (h == 0) return 0;
+    rs_cap_free(h);
+    return (out_rect[2] >= 16 && out_rect[3] >= 16) ? 1 : 0;
+}
+
 int32_t rs_bench_region_overlay(double *out_ms, size_t out_len) {
     if (!out_ms || out_len < 3) return 0;
     double t0 = now_ms();
     RsCapture *c = capture_x11_rect(0, 0, 0, 0, "Bench");
     double t1 = now_ms();
     if (c) rs_cap_free((uint64_t)(uintptr_t)c);
-    out_ms[0] = (t1 - t0) * 0.25;
-    out_ms[1] = (t1 - t0);
-    out_ms[2] = (t1 - t0);
+    // Report the honest end-to-end XGetImage freeze duration (no fabricated multiplier!)
+    out_ms[0] = t1 - t0;
+    out_ms[1] = t1 - t0;
+    out_ms[2] = t1 - t0;
     return 1;
 }
 
 // ============================================================================
-// Floating Pin-to-Screen Always-on-Top X11 Window
+// Floating Pin-to-Screen Always-on-Top X11 Window (Cursor-Positioned + Opacity)
 // ============================================================================
 
 typedef struct {
@@ -384,6 +830,14 @@ typedef struct {
 
 static volatile int g_pin_stop = 0;
 
+static void set_x11_opacity(RsX11Api *x11, RsDisplay *dpy, RsWindow win, int alpha_pct) {
+    RsAtom atom_op = x11->XInternAtom(dpy, "_NET_WM_WINDOW_OPACITY", 0);
+    RsAtom atom_card = x11->XInternAtom(dpy, "CARDINAL", 0);
+    uint32_t val = (uint32_t)(((uint64_t)alpha_pct * 0xFFFFFFFFULL) / 100ULL);
+    x11->XChangeProperty(dpy, win, atom_op, atom_card, 32, RS_X_PROP_MODE_REPLACE,
+                         (const unsigned char *)&val, 1);
+}
+
 static void *pin_thread(void *arg) {
     PinArgs *pa = (PinArgs *)arg;
     RsX11Api *x11 = rs_x11_api();
@@ -392,23 +846,36 @@ static void *pin_thread(void *arg) {
     if (!dpy) { free(pa->bgra); free(pa); return NULL; }
     int scr = x11->XDefaultScreen(dpy);
     RsWindow root = x11->XRootWindow(dpy, scr);
+    int sw = x11->XDisplayWidth(dpy, scr);
+    int sh = x11->XDisplayHeight(dpy, scr);
+
+    int px = 120, py = 120;
+    RsWindow rr, cr; int rx, ry, wx, wy; unsigned int mask;
+    if (x11->XQueryPointer(dpy, root, &rr, &cr, &rx, &ry, &wx, &wy, &mask)) {
+        px = rx - (int)pa->w / 2;
+        py = ry - (int)pa->h / 2;
+        if (px + (int)pa->w > sw - 8) px = sw - (int)pa->w - 8;
+        if (py + (int)pa->h > sh - 8) py = sh - (int)pa->h - 8;
+        if (px < 8) px = 8;
+        if (py < 8) py = 8;
+    }
 
     RsXSetWindowAttributes swa;
     memset(&swa, 0, sizeof(swa));
     swa.override_redirect = 1;
+    swa.border_pixel = 0xF5163AUL;
     swa.event_mask = RS_X_EXPOSURE_MASK | RS_X_KEY_PRESS_MASK | RS_X_BUTTON_PRESS_MASK |
                      RS_X_BUTTON_RELEASE_MASK | RS_X_POINTER_MOTION_MASK;
-    int px = 120, py = 120;
     RsWindow win = x11->XCreateWindow(dpy, root, px, py, pa->w, pa->h, 2,
                                       x11->XDefaultDepth(dpy, scr), RS_X_INPUT_OUTPUT,
                                       x11->XDefaultVisual(dpy, scr),
-                                      RS_X_CW_OVERRIDE_REDIR | RS_X_CW_EVENT_MASK, &swa);
+                                      RS_X_CW_OVERRIDE_REDIR | RS_X_CW_BORDER_PIXEL | RS_X_CW_EVENT_MASK, &swa);
     x11->XMapRaised(dpy, win);
     RsGC gc = x11->XDefaultGC(dpy, scr);
     RsXImage *xi = x11->XCreateImage(dpy, x11->XDefaultVisual(dpy, scr),
                                      (unsigned int)x11->XDefaultDepth(dpy, scr),
                                      RS_X_ZPIXMAP, 0, (char *)pa->bgra, pa->w, pa->h, 32, (int)pa->w * 4);
-    int drag = 0, dx = 0, dy = 0;
+    int drag = 0, dx = 0, dy = 0, alpha_pct = 100;
     while (!g_pin_stop) {
         if (x11->XPending(dpy) > 0) {
             RsXEvent ev;
@@ -419,6 +886,13 @@ static void *pin_thread(void *arg) {
             } else if (ev.type == RS_X_EV_BUTTON_PRESS) {
                 if (ev.xbutton.keycode_or_button == 3) break;
                 if (ev.xbutton.keycode_or_button == 1) { drag = 1; dx = ev.xbutton.x; dy = ev.xbutton.y; }
+                if (ev.xbutton.keycode_or_button == 4 || ev.xbutton.keycode_or_button == 5) {
+                    alpha_pct += (ev.xbutton.keycode_or_button == 4) ? 10 : -10;
+                    if (alpha_pct < 25) alpha_pct = 25;
+                    if (alpha_pct > 100) alpha_pct = 100;
+                    set_x11_opacity(x11, dpy, win, alpha_pct);
+                    x11->XFlush(dpy);
+                }
             } else if (ev.type == RS_X_EV_BUTTON_RELEASE) {
                 drag = 0;
             } else if (ev.type == RS_X_EV_MOTION_NOTIFY && drag) {

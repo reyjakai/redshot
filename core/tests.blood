@@ -1,7 +1,9 @@
 namespace redshot_core
 
 // ============================================================================
-// Unit Tests for Redshot Core Model, Undo/Redo, Crop, Redaction & Rasterizer
+// Comprehensive Unit Tests for Redshot Core Model, Vector Selection/Resize,
+// O(W*H) Blur, TrueType Font Rasterizer, DPI-Aware Editor UI, Modal Blocking,
+// Pan/Zoom, Shift-Constrain, Collision-Free Paths & Strict Updater Verification
 // ============================================================================
 
 priv fn make_checker_rgba(w: u32, h: u32) -> Vec<u8> {
@@ -23,6 +25,39 @@ priv fn make_checker_rgba(w: u32, h: u32) -> Vec<u8> {
     buf
 }
 
+priv fn make_test_vm() -> EditorViewModel {
+    EditorViewModel {
+        tool_id: 0,
+        color_rgba: 0xFF1840FFu32,
+        stroke_w: 4,
+        censor_str: 12,
+        can_undo: false,
+        can_redo: false,
+        has_anns: false,
+        has_selection: false,
+        sel_bounds: .None,
+        sel_handles: [],
+        zoom_fit: true,
+        zoom_pct: 100,
+        post_act: 0,
+        fmt_id: 0,
+        jpeg_quality: 92u32,
+        delay_ms: 0u32,
+        video_fps: 30u32,
+        recording: false,
+        inc_cur: false,
+        play_snd: true,
+        autostart: false,
+        auto_copy: true,
+        min_to_tray: true,
+        prtscn_ok: true,
+        dirty: false,
+        save_dir: "C:\\Shots",
+        status_txt: "Ready",
+        text_draft: "Note",
+    }
+}
+
 test "rect normalization and clamping" {
     let r = RectI.from_points(120, 90, 20, 10)
     assert(r.x == 20 && r.y == 10 && r.w == 100 && r.h == 80)
@@ -30,7 +65,7 @@ test "rect normalization and clamping" {
     assert(clamped.x == 0 && clamped.y == 50 && clamped.w == 100 && clamped.h == 50)
 }
 
-test "undo redo and step badge counter" {
+test "undo redo step badge counter and bounded redo stack" {
     let doc = EditorDoc.from_capture(64u32, 64u32, make_checker_rgba(64u32, 64u32), "Test")
     assert(doc.has_image())
     assert(!doc.can_undo())
@@ -53,6 +88,67 @@ test "undo redo and step badge counter" {
     assert(doc.redo())
     assert(doc.annotations.len() == 1u64)
     assert(doc.next_step_num == 2u32)
+    doc.release_memory()
+    assert(!doc.has_image())
+    assert(doc.base_rgba.is_empty())
+}
+
+test "vector annotation selection move resize recolor retext and delete" {
+    let doc = EditorDoc.from_capture(200u32, 200u32, make_checker_rgba(200u32, 200u32), "Vec")
+    doc.add_annotation(Annotation {
+        tool: .Rectangle,
+        x0: 20, y0: 30, x1: 100, y1: 90,
+        color: rgb(255u8, 24u8, 64u8),
+        stroke_width: 4u32,
+        points: [], text: "", step_num: 0u32, intensity: 0u32,
+    })
+    doc.add_annotation(Annotation {
+        tool: .Text,
+        x0: 120, y0: 140, x1: 120, y1: 140,
+        color: rgb(34u8, 197u8, 94u8),
+        stroke_width: 4u32,
+        points: [], text: "Hello World", step_num: 0u32, intensity: 0u32,
+    })
+
+    // Hit-test rectangle corner handle
+    let hit_corner = doc.hit_test_annotation(100, 90, 8)
+    assert(hit_corner is .Some(_))
+    if hit_corner is .Some((idx, handle)) {
+        assert(idx == 0u64 && handle == HIT_END)
+        assert(doc.resize_annotation(idx, handle, 130, 110))
+        assert(doc.annotations[0u64].x1 == 130 && doc.annotations[0u64].y1 == 110)
+    }
+
+    // Move rectangle
+    assert(doc.move_annotation(0u64, 10, -5))
+    assert(doc.annotations[0u64].x0 == 30 && doc.annotations[0u64].y0 == 25)
+
+    // Update color & text on individual annotations
+    assert(doc.set_annotation_color(0u64, rgb(59u8, 130u8, 246u8)))
+    assert(doc.annotations[0u64].color.b == 246u8)
+    assert(doc.set_annotation_text(1u64, "Updated\nLine 2"))
+    assert(doc.annotations[1u64].text == "Updated\nLine 2")
+
+    // Delete just the first annotation, leaving the second intact
+    assert(doc.delete_annotation(0u64))
+    assert(doc.annotations.len() == 1u64)
+    assert(doc.annotations[0u64].tool == .Text)
+
+    // Undo restores the deleted annotation
+    assert(doc.undo())
+    assert(doc.annotations.len() == 2u64)
+}
+
+test "shift constrain snaps lines to 45 degrees and boxes to 1:1 square" {
+    // Almost horizontal -> snaps flat
+    let (hx, hy) = constrain_drag_end(.Arrow, 100, 100, 180, 112)
+    assert(hx == 180 && hy == 100)
+    // Almost 45-degree diagonal -> snaps exact 45
+    let (dx, dy) = constrain_drag_end(.Line, 100, 100, 170, 150)
+    assert(dx == 170 && dy == 170)
+    // Rectangle -> 1:1 square
+    let (rx, ry) = constrain_drag_end(.Rectangle, 50, 50, 110, 80)
+    assert(rx == 110 && ry == 110)
 }
 
 test "crop remaps pixels and annotations and supports undo" {
@@ -91,33 +187,31 @@ test "pixelate censor modifies interior and preserves exterior" {
     })
     let out = composite_document(doc)
     assert(out[0u64] == outside_before)
-    // Inside an 8x8 tile spanning bright(220) and dark(30) 4x4 checkers, average is ~125
     let inner_idx: u64 = (18u64 * 64u64 + 18u64) * 4u64
     assert(out[inner_idx] > 100u8 && out[inner_idx] < 150u8)
 }
 
-test "blur censor smooths interior and preserves exterior" {
-    let base = make_checker_rgba(64u32, 64u32)
-    let doc = EditorDoc.from_capture(64u32, 64u32, move base, "Blur")
+test "sliding window O(W*H) blur smooths interior and preserves exterior" {
+    let base = make_checker_rgba(96u32, 96u32)
+    let doc = EditorDoc.from_capture(96u32, 96u32, move base, "Blur")
     doc.add_annotation(Annotation {
         tool: .Blur,
-        x0: 12, y0: 12, x1: 52, y1: 52,
+        x0: 12, y0: 12, x1: 84, y1: 84,
         color: rgb(0u8, 0u8, 0u8),
         stroke_width: 1u32,
         points: [],
         text: "",
         step_num: 0u32,
-        intensity: 6u32,
+        intensity: 12u32,
     })
     let out = composite_document(doc)
-    let corner: u8 = out[0u64]
-    assert(corner == 220u8)
-    let mid_idx: u64 = (32u64 * 64u64 + 32u64) * 4u64
-    assert(out[mid_idx] > 70u8 && out[mid_idx] < 185u8)
+    assert(out[0u64] == 220u8)
+    let mid_idx: u64 = (48u64 * 96u64 + 48u64) * 4u64
+    assert(out[mid_idx] > 85u8 && out[mid_idx] < 165u8)
 }
 
-test "arrow rectangle ellipse step badge and text rasterize visibly" {
-    let doc = EditorDoc.from_capture(128u32, 128u32, make_checker_rgba(128u32, 128u32), "Shapes")
+test "arrow rectangle ellipse step badge and multiline text rasterize visibly" {
+    let doc = EditorDoc.from_capture(160u32, 160u32, make_checker_rgba(160u32, 160u32), "Shapes")
     doc.add_annotation(Annotation {
         tool: .Arrow,
         x0: 10, y0: 10, x1: 80, y1: 80,
@@ -130,7 +224,7 @@ test "arrow rectangle ellipse step badge and text rasterize visibly" {
     })
     doc.add_annotation(Annotation {
         tool: .StepBadge,
-        x0: 100, y0: 30, x1: 100, y1: 30,
+        x0: 120, y0: 30, x1: 120, y1: 30,
         color: rgb(255u8, 24u8, 64u8),
         stroke_width: 4u32,
         points: [],
@@ -144,20 +238,26 @@ test "arrow rectangle ellipse step badge and text rasterize visibly" {
         color: rgb(255u8, 24u8, 64u8),
         stroke_width: 3u32,
         points: [],
-        text: "BUG!",
+        text: "Bug (Line 1)\nLine 2!",
         step_num: 0u32,
         intensity: 0u32,
     })
     let out = composite_document(doc)
-    // Midpoint of arrow at (45,45) should be crimson (high R, low G)
-    let mid_idx: u64 = (45u64 * 128u64 + 45u64) * 4u64
+    let mid_idx: u64 = (45u64 * 160u64 + 45u64) * 4u64
     assert(out[mid_idx] > 200u8 && out[mid_idx + 1u64] < 80u8)
 }
 
-test "filename formatting and config json roundtrip" {
+test "filename formatting deduplication and config json roundtrip" {
     let fname = format_capture_filename(1798435495u64, "Task Manager / Processes", "png")
     assert(fname.starts_with("redshot_"))
     assert(fname.ends_with(".png"))
+    let vname = format_capture_filename(1798435495u64, "video", "mp4")
+    assert(vname.starts_with("redshot_") && vname.ends_with("_video.mp4"))
+    assert(dedupe_filename("shot.png", 0u32) == "shot.png")
+    assert(dedupe_filename("shot.png", 1u32) == "shot_1.png")
+    assert(dedupe_filename("shot.png", 2u32) == "shot_2.png")
+    assert(dedupe_filename("clip.mp4", 1u32) == "clip_1.mp4")
+
     let cfg = AppConfig.default_for("C:\\Users\\demo\\Pictures")
     let raw = std.json.encode<AppConfig>(cfg)
     let parsed: Option<AppConfig> = try {
@@ -224,10 +324,7 @@ test "pure blood png jpeg bmp and win32 dib encoding roundtrip" {
     assert(dib[0u64] == 40u8)
 }
 
-test "auto copy clipboard defaults true including legacy config json" {
-    let cfg = AppConfig.default_for("C:\\Users\\demo\\Pictures")
-    assert(cfg.auto_copy_clipboard)
-    // Legacy config JSON without auto_copy_clipboard field should default to true
+test "legacy config json decodes with defaults for new fields" {
     let legacy_json: str = "{\"save_dir\":\"Shots\",\"default_format\":\"png\",\"jpeg_quality\":92,\"post_action\":\"ask\",\"include_cursor\":false,\"play_sound\":true,\"start_with_windows\":false,\"minimize_to_tray\":true,\"last_region_valid\":false,\"last_rx\":0,\"last_ry\":0,\"last_rw\":0,\"last_rh\":0,\"window_has_placement\":false,\"window_x\":0,\"window_y\":0,\"window_w\":1180,\"window_h\":760,\"window_maximized\":false}"
     let parsed: Option<AppConfig> = try {
         .Some(std.json.decode<AppConfig>(legacy_json)?)
@@ -237,78 +334,84 @@ test "auto copy clipboard defaults true including legacy config json" {
     assert(parsed is .Some(_))
     if parsed is .Some(p) {
         assert(p.auto_copy_clipboard)
+        assert(p.capture_delay_ms == 0u32)
+        assert(p.video_fps == 30u32)
+        assert(p.minimize_to_tray)
     }
 }
 
-test "pure blood editor ui renders hits buttons toggles settings and handles shortcuts" {
+test "editor ui dpi scaling modal click blocking pan zoom and shortcuts" {
     let ui: EditorUi = EditorUi.new(UiFonts.empty(), 1200, 760)
+    ui.set_dpi(144) // 150% DPI scaling!
+    assert(ui.dpi == 144)
+    assert(ui.dpi_scale > 1.49f32 && ui.dpi_scale < 1.51f32)
+
     let px: Vec<u8> = make_checker_rgba(160u32, 120u32)
     ui.set_image(160u32, 120u32, px.view_of())
-    let vm: EditorViewModel = EditorViewModel {
-        tool_id: 0,
-        color_rgba: 0xFF1840FFu32,
-        stroke_w: 4,
-        censor_str: 12,
-        can_undo: false,
-        can_redo: false,
-        has_anns: false,
-        zoom_fit: true,
-        zoom_pct: 100,
-        post_act: 0,
-        fmt_id: 0,
-        inc_cur: false,
-        play_snd: true,
-        autostart: false,
-        auto_copy: true,
-        prtscn_ok: true,
-        status_txt: "Ready",
-        text_draft: "NOTE",
-        gpu_name: "Vulkan 1.4",
-    }
+    let vm: EditorViewModel = make_test_vm()
     ui.render(vm)
     assert(ui.fb_bgra.len() == 1200u64 * 760u64 * 4u64)
-    assert(ui.btns.len() > 25u64)
-    assert(ui.disp_w == 160 && ui.disp_h == 120)
+    assert(ui.btns.len() > 20u64)
 
-    // Keyboard shortcuts work directly in pure Blood
+    // Keyboard shortcuts including Select (V), Open (Ctrl+O), Paste (Ctrl+V), Delete (46)
     assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 67, MOD_CTRL) is .Copy)
+    assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 79, MOD_CTRL) is .OpenImage)
+    assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 86, MOD_CTRL) is .PasteImage)
+    assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 82, MOD_CTRL | MOD_SHIFT) is .ToggleRecord)
+    assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 86, 0) is .SelectTool(_))
+    assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 46, 0) is .DeleteSelected)
     assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 71, 0) is .Beautify)
-    assert(ui.handle_raw_event(0, WIN_EV_KEY_DOWN, 82, 0) is .SelectTool(_))
+
+    // Mouse wheel zooms in/out
+    assert(ui.handle_raw_event_ext(0, WIN_EV_MOUSE_WHEEL, 500, 400, 120, 0) is .ZoomIn)
+    assert(ui.handle_raw_event_ext(0, WIN_EV_MOUSE_WHEEL, 500, 400, -120, 0) is .ZoomOut)
+
+    // Middle-mouse drag pans canvas
+    let _ = ui.handle_raw_event_ext(0, WIN_EV_MOUSE_DOWN, 400, 300, BTN_MIDDLE, 0)
+    let _ = ui.handle_raw_event_ext(0, WIN_EV_MOUSE_MOVE, 450, 330, 0, 0)
+    let _ = ui.handle_raw_event_ext(0, WIN_EV_MOUSE_UP, 450, 330, BTN_MIDDLE, 0)
+    assert(ui.pan_x == 50 && ui.pan_y == 30)
 
     // Dragging on the rendered screenshot canvas commits mapped image coordinates
-    let _ = ui.handle_raw_event(0, WIN_EV_MOUSE_DOWN, ui.disp_x + 10, ui.disp_y + 12)
-    let _ = ui.handle_raw_event(0, WIN_EV_MOUSE_MOVE, ui.disp_x + 50, ui.disp_y + 60)
-    let commit = ui.handle_raw_event(0, WIN_EV_MOUSE_UP, ui.disp_x + 50, ui.disp_y + 60)
+    ui.reset_pan()
+    ui.render(vm)
+    let _ = ui.handle_raw_event_ext(0, WIN_EV_MOUSE_DOWN, ui.disp_x + 10, ui.disp_y + 12, BTN_LEFT, 0)
+    let _ = ui.handle_raw_event_ext(0, WIN_EV_MOUSE_MOVE, ui.disp_x + 50, ui.disp_y + 60, 0, 0)
+    let commit = ui.handle_raw_event_ext(0, WIN_EV_MOUSE_UP, ui.disp_x + 50, ui.disp_y + 60, BTN_LEFT, 0)
     assert(commit is .DragCommit { .. })
 
-    // Opening Settings modal exposes Auto-Copy toggle and Check for Updates button
+    // Settings modal blocks clicks to background toolbar buttons and closes on backdrop click!
     ui.show_settings = true
     ui.render(vm)
-    let mx: i32 = (1200 - 480) / 2
-    let my: i32 = (760 - 456) / 2
-    let toggled = ui.handle_raw_event(0, WIN_EV_MOUSE_DOWN, mx + 40, my + 215)
-    assert(toggled is .ToggleAutoCopy)
-    let upd_btn = ui.handle_raw_event(0, WIN_EV_MOUSE_DOWN, mx + 40, my + 415)
-    assert(upd_btn is .CheckUpdate)
+    // Top-left "Region" button position (140, 20) is behind the modal — MUST NOT trigger CapRegion!
+    let bg_click = ui.handle_raw_event_ext(0, WIN_EV_MOUSE_DOWN, 140, 20, BTN_LEFT, 0)
+    assert(!(bg_click is .CapRegion))
+    assert(!ui.show_settings) // Clicking outside modal closes it cleanly
+
+    // Narrow 640px responsive layout renders without crashing or button overlap
+    let narrow: EditorUi = EditorUi.new(UiFonts.empty(), 640, 480)
+    narrow.render(vm)
+    assert(narrow.fb_bgra.len() == 640u64 * 480u64 * 4u64)
 }
 
-test "pure blood self updater semver json and sha256 verification" {
-    assert(is_newer_version("0.4.0", "v0.4.1"))
-    assert(is_newer_version("0.4.1", "v0.5.0"))
-    assert(is_newer_version("0.4.1", "1.0.0"))
-    assert(!is_newer_version("0.4.1", "v0.4.1"))
-    assert(!is_newer_version("0.4.1", "v0.3.9"))
+test "self updater semver prerelease json and strict sha256 verification" {
+    assert(is_newer_version("0.4.3", "v0.5.0"))
+    assert(is_newer_version("0.5.0-rc1", "0.5.0"))
+    assert(!is_newer_version("0.5.0", "0.5.0-rc1"))
+    assert(!is_newer_version("0.5.0", "v0.5.0"))
+    assert(!is_newer_version("0.5.0", "v0.4.9"))
 
-    let rel_json: str = "{\"tag_name\":\"v0.4.2\",\"name\":\"Redshot v0.4.2\"}"
+    let rel_json: str = "{\"tag_name\":\"v0.5.0\",\"name\":\"Redshot v0.5.0\"}"
     let tag_opt: Option<str> = parse_release_tag(std.bytes.of_str(rel_json).view_of())
     assert(tag_opt is .Some(_))
     if tag_opt is .Some(t) {
-        assert(t == "v0.4.2")
+        assert(t == "v0.5.0")
     }
 
     let payload: Vec<u8> = std.bytes.of_str("redshot-test-binary")
     let digest_hex: str = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
-    let sums: str = "${digest_hex}  redshot.exe\n0000000000000000000000000000000000000000000000000000000000000000  redshot-linux-x86_64\n"
+    // Test suffix-attack rejection (fake-redshot.exe must NOT match redshot.exe!) AND binary '*' + tab formats
+    let sums: str = "1111111111111111111111111111111111111111111111111111111111111111  fake-redshot.exe\n${digest_hex}\t*redshot.exe\n0000000000000000000000000000000000000000000000000000000000000000  redshot-linux-x86_64\n"
     let parsed_sha: Option<str> = parse_sha256_for_asset(sums, "redshot.exe")
     assert(parsed_sha is .Some(_))
     if parsed_sha is .Some(h) {
@@ -321,4 +424,44 @@ test "pure blood self updater semver json and sha256 verification" {
     mz[1u64] = 90u8
     assert(has_valid_exe_magic(mz.view_of(), true))
     assert(!has_valid_exe_magic(mz.view_of(), false))
+}
+
+test "truetype font rasterizer loads system fonts and renders multiline rgba text" {
+    provide { std.sys.Host } {
+        let fonts: UiFonts = UiFonts.load_system()
+        let (mw, mh, lh): (i32, i32, i32) = fonts.measure_multiline(FONT_BOLD, 18u32, "Hello, World!\nLine (2)")
+        assert(mw > 30 && mh >= lh * 2 && lh >= 18)
+
+        let buf: Vec<u8> = Vec.filled(200u64 * 80u64 * 4u64, 0u8)
+        let n: u64 = buf.len()
+        fonts.draw_text_rgba(mut buf.items.slice_mut(0u64, n), 200, 80, FONT_BOLD, 20u32, "Hello (Mixed)!", 10, 10, 180, 40, 0, 255u8, 255u8, 255u8)
+        let lit: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            if buf[i] > 100u8 {
+                lit += 1u64
+            }
+            i += 4u64
+        }
+        assert(lit > 40u64)
+    }
+}
+
+test "cli rect and duration parsers handle multi-monitor coords decimals and invalid inputs" {
+    let r1 = parse_rect_spec("-1920, 0, 1280, 720")
+    assert(r1 is .Some(_))
+    if r1 is .Some(r) {
+        assert(r.x == -1920 && r.y == 0 && r.w == 1280 && r.h == 720)
+    }
+    assert(parse_rect_spec("10,20,3,100") is .None)
+    assert(parse_rect_spec("10,20,30") is .None)
+    assert(parse_rect_spec("abc,0,100,100") is .None)
+
+    assert(parse_duration_ms("3") is .Some(3000u32))
+    assert(parse_duration_ms("2.5") is .Some(2500u32))
+    assert(parse_duration_ms("0.25") is .Some(250u32))
+    assert(parse_duration_ms("0.05") is .Some(200u32))
+    assert(parse_duration_ms("999") is .Some(300_000u32))
+    assert(parse_duration_ms("0") is .None)
+    assert(parse_duration_ms("abc") is .None)
 }

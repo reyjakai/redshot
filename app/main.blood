@@ -1,11 +1,61 @@
 namespace redshot_app
 
 // ============================================================================
-// Redshot v0.4.3 Entry Point — Pure-Blood UI + Lazy Tray Daemon + Vulkan 1.3
+// Redshot v0.5.0 Entry Point — Pure-Blood UI + Lightweight Native Tray Daemon
 // ============================================================================
 
-pub const APP_WINDOW_TITLE: str = "Redshot v0.4.3 — Pure Blood + Vulkan Editor"
+pub const APP_WINDOW_TITLE: str = "Redshot v0.5.0 — Native Screenshot Editor"
 pub const SINGLE_INSTANCE_MUTEX: str = "Local\\RedshotSingleInstanceMutex"
+
+@derive(std.Json)
+priv struct CliErrOut {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct CliWindowItem {
+    pub title: str
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+@derive(std.Json)
+priv struct CliListOut {
+    pub ok: bool
+    pub windows: Vec<CliWindowItem>
+}
+
+@derive(std.Json)
+priv struct CliShotOut {
+    pub ok: bool
+    pub mode: str
+    pub title: str
+    pub x: i32
+    pub y: i32
+    pub w: u32
+    pub h: u32
+    pub path: str
+    pub ocr: str
+}
+
+@derive(std.Json)
+priv struct CliVideoOut {
+    pub ok: bool
+    pub mode: str
+    pub title: str
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub fps: u32
+    pub frames: u32
+    pub duration_ms: u32
+    pub bytes: u64
+    pub path: str
+}
 
 priv fn handle_tray_cmd(mut s: AppState, cmd: i32, arg: i32) needs {
     redshot_native.RedshotSys,
@@ -15,15 +65,18 @@ priv fn handle_tray_cmd(mut s: AppState, cmd: i32, arg: i32) needs {
     std.sys.Process,
 } {
     if cmd == redshot_native.CMD_CAPTURE_REGION {
-        s.run_capture(.Region, false)
+        s.run_capture(.Region, false, 0u32)
+    } else if cmd == redshot_native.CMD_CAPTURE_DELAYED {
+        let delay: u32 = if arg > 0 { arg.to_u32() } else { 3000u32 }
+        s.run_capture(.Region, false, delay)
     } else if cmd == redshot_native.CMD_CAPTURE_OCR {
-        s.run_capture(.Region, true)
+        s.run_capture(.Region, true, 0u32)
     } else if cmd == redshot_native.CMD_CAPTURE_WINDOW {
-        s.run_capture(.Window, false)
+        s.run_capture(.Window, false, 0u32)
     } else if cmd == redshot_native.CMD_CAPTURE_FULLSCREEN {
-        s.run_capture(.FullScreen, false)
+        s.run_capture(.FullScreen, false, 0u32)
     } else if cmd == redshot_native.CMD_CAPTURE_LAST_REGION {
-        s.run_capture(.LastRegion, false)
+        s.run_capture(.LastRegion, false, 0u32)
     } else if cmd == redshot_native.CMD_OPEN_EDITOR {
         s.open_editor_window(false)
     } else if cmd == redshot_native.CMD_OPEN_FOLDER {
@@ -41,11 +94,14 @@ priv fn handle_tray_cmd(mut s: AppState, cmd: i32, arg: i32) needs {
             .AskPopup
         }
         s.config.post_action = redshot_core.post_action_id(act)
+        redshot_native.set_tray_post_action(arg)
         s.config_dirty = true
         s.status_msg = "After capture: ${redshot_core.post_action_label(act)}"
         s.sync_editor()
     } else if cmd == redshot_native.CMD_CHECK_UPDATE {
         s.run_update_check(!redshot_native.win_is_open())
+    } else if cmd == redshot_native.CMD_TOGGLE_RECORD {
+        s.toggle_video_recording()
     } else if cmd == redshot_native.CMD_QUIT {
         s.quit_requested = true
     }
@@ -65,7 +121,14 @@ priv fn handle_editor_action(mut s: AppState, move act: redshot_core.EditorActio
             return
         },
         .Close => {
-            s.close_editor_to_tray()
+            // Honor minimize_to_tray setting (and exit cleanly on Linux when there is no tray icon!)
+            if s.config.minimize_to_tray && (std.os.target() is .Windows) {
+                let release_mem: bool = !s.doc.dirty || s.doc.annotations.is_empty()
+                s.close_editor_to_tray(release_mem)
+            } else {
+                s.close_editor_to_tray(true)
+                s.quit_requested = true
+            }
             return
         },
         .Quit => {
@@ -73,16 +136,61 @@ priv fn handle_editor_action(mut s: AppState, move act: redshot_core.EditorActio
             return
         },
         .CapRegion => {
-            s.run_capture(.Region, false)
+            s.run_capture(.Region, false, 0u32)
             return
         },
         .CapWindow => {
-            s.run_capture(.Window, false)
+            s.run_capture(.Window, false, 0u32)
             return
         },
         .CapFull => {
-            s.run_capture(.FullScreen, false)
+            s.run_capture(.FullScreen, false, 0u32)
             return
+        },
+        .ToggleRecord => {
+            s.toggle_video_recording()
+            return
+        },
+        .SetVideoFps(fps) => {
+            s.config.video_fps = if fps >= 50 { 60u32 } else { 30u32 }
+            s.config_dirty = true
+            s.status_msg = "Video recording frame rate set to ${s.config.video_fps} FPS"
+        },
+        .OpenImage => {
+            if redshot_native.open_image_dialog(s.config.save_dir) is .Some(p) {
+                if redshot_native.load_image_file(p) is .Some(cap) {
+                    let _ = s.load_capture_into_doc(move cap, "Opened")
+                } else {
+                    s.status_msg = "Failed to open image: ${p}"
+                }
+            }
+        },
+        .DropFile => {
+            if redshot_native.win_take_drop_path() is .Some(p) {
+                if redshot_native.load_image_file(p) is .Some(cap) {
+                    let _ = s.load_capture_into_doc(move cap, "Dropped")
+                } else {
+                    s.status_msg = "Unsupported dropped file: ${p}"
+                }
+            }
+        },
+        .PasteImage => {
+            if redshot_native.paste_image_from_clipboard() is .Some(cap) {
+                let _ = s.load_capture_into_doc(move cap, "Pasted")
+            } else {
+                s.status_msg = "No image found on clipboard"
+            }
+        },
+        .PasteText => {
+            if redshot_native.paste_text_from_clipboard() is .Some(ptxt) {
+                s.text_draft = "${s.text_draft}${ptxt}"
+                s.editor_ui.text_draft = s.text_draft.clone()
+                if s.doc.selected_idx is .Some(si) {
+                    if s.doc.set_annotation_text(si, s.text_draft) {
+                        s.recomposite()
+                    }
+                }
+            }
         },
         .Copy => {
             let _ = s.export_copy_clipboard(false)
@@ -100,59 +208,90 @@ priv fn handle_editor_action(mut s: AppState, move act: redshot_core.EditorActio
             let _ = s.export_pin(false)
         },
         .Beautify => {
-            if s.doc.apply_beautify() {
+            if s.doc.apply_beautify_with_fonts(mut s.editor_ui.fonts) {
                 s.recomposite()
-                let copied: bool = s.maybe_auto_copy()
-                s.status_msg = if copied {
-                    "Beautified (${s.doc.base_w} x ${s.doc.base_h}) & copied — Ctrl+Z to undo"
-                } else {
-                    "Beautified frame (${s.doc.base_w} x ${s.doc.base_h}) — Ctrl+Z to undo"
-                }
+                s.status_msg = "Beautified frame (${s.doc.base_w} x ${s.doc.base_h}) — Ctrl+Z to undo, Ctrl+C to copy"
             }
         },
         .OpenFolder => {
             redshot_native.open_folder(s.config.save_dir)
         },
+        .PickSaveFolder => {
+            if redshot_native.pick_folder_dialog(s.config.save_dir) is .Some(dir) {
+                s.config.save_dir = dir.clone()
+                s.config_dirty = true
+                s.status_msg = "Save folder set to: ${dir}"
+            }
+        },
         .Undo => {
             if s.doc.undo() {
                 s.recomposite()
-                let _ = s.maybe_auto_copy()
                 s.status_msg = "Undid last edit"
             }
         },
         .Redo => {
             if s.doc.redo() {
                 s.recomposite()
-                let _ = s.maybe_auto_copy()
                 s.status_msg = "Redid edit"
             }
         },
         .Clear => {
             if s.doc.clear_annotations() {
                 s.recomposite()
-                let _ = s.maybe_auto_copy()
                 s.status_msg = "Cleared all annotations"
+            }
+        },
+        .DeleteSelected => {
+            if s.doc.selected_idx is .Some(si) {
+                if s.doc.delete_annotation(si) {
+                    s.recomposite()
+                    s.status_msg = "Deleted selected annotation"
+                }
             }
         },
         .SelectTool(tid) => {
             s.tool_id = tid
+            if tid != 12 {
+                s.doc.selected_idx = .None
+            }
+            redshot_native.win_set_cursor(if tid == 12 { redshot_native.CUR_ARROW } else if tid == 10 { redshot_native.CUR_IBEAM } else { redshot_native.CUR_CROSS })
         },
         .SelectColor(col) => {
             s.color = u32_to_rgba(col)
+            if s.doc.selected_idx is .Some(si) {
+                if s.doc.set_annotation_color(si, s.color) {
+                    s.recomposite()
+                    s.status_msg = "Updated selected annotation color"
+                }
+            }
         },
         .SetStroke(sw) => {
             s.stroke_width = sw.to_u32()
+            if s.doc.selected_idx is .Some(si) {
+                if s.doc.set_annotation_stroke(si, s.stroke_width) {
+                    s.recomposite()
+                    s.status_msg = "Updated selected annotation size"
+                }
+            }
         },
         .SetStrength(st) => {
             s.censor_strength = st.to_u32()
+            if s.doc.selected_idx is .Some(si) {
+                if s.doc.set_annotation_intensity(si, s.censor_strength) {
+                    s.recomposite()
+                    s.status_msg = "Updated selected filter strength"
+                }
+            }
         },
         .ZoomFit => {
             s.zoom_fit = true
             s.zoom_pct = 100
+            s.editor_ui.reset_pan()
         },
         .Zoom100 => {
             s.zoom_fit = false
             s.zoom_pct = 100
+            s.editor_ui.reset_pan()
         },
         .ZoomIn => {
             s.zoom_fit = false
@@ -164,6 +303,11 @@ priv fn handle_editor_action(mut s: AppState, move act: redshot_core.EditorActio
         },
         .TextChange(txt) => {
             s.text_draft = move txt
+            if s.doc.selected_idx is .Some(si) {
+                if s.doc.set_annotation_text(si, s.text_draft) {
+                    s.recomposite()
+                }
+            }
         },
         .ToggleCursor => {
             s.config.include_cursor = !s.config.include_cursor
@@ -182,17 +326,31 @@ priv fn handle_editor_action(mut s: AppState, move act: redshot_core.EditorActio
             s.config.auto_copy_clipboard = !s.config.auto_copy_clipboard
             s.config_dirty = true
             s.status_msg = if s.config.auto_copy_clipboard {
-                "Auto-copy screenshots to clipboard: ON"
+                "Auto-copy on capture / editor close: ON"
             } else {
-                "Auto-copy screenshots to clipboard: OFF"
+                "Auto-copy on capture / editor close: OFF"
             }
+        },
+        .ToggleMinToTray => {
+            s.config.minimize_to_tray = !s.config.minimize_to_tray
+            s.config_dirty = true
+        },
+        .SetDelayMs(ms) => {
+            s.config.capture_delay_ms = if ms < 0 { 0u32 } else { ms.to_u32() }
+            s.config_dirty = true
+            s.status_msg = "Capture delay set to ${s.config.capture_delay_ms / 1000u32}s"
+        },
+        .SetJpegQuality(q) => {
+            s.config.jpeg_quality = std.num.clamp<i32>(q, 50, 100).to_u32()
+            s.config_dirty = true
+            s.status_msg = "JPEG quality set to ${s.config.jpeg_quality}%"
         },
         .ClaimPrtscn => {
             let ok: bool = redshot_native.claim_prtscn()
             s.status_msg = if ok {
                 "PrintScreen claimed! Press PrintScreen anytime to capture."
             } else {
-                "Disabled Win11 Snipping hijack — close other capture apps if PrintScreen is still busy"
+                "Disabled Win11 Snipping key — sign out or close other capture apps if PrintScreen is still held"
             }
         },
         .CheckUpdate => {
@@ -211,24 +369,54 @@ priv fn handle_editor_action(mut s: AppState, move act: redshot_core.EditorActio
                 .AskPopup
             }
             s.config.post_action = redshot_core.post_action_id(act_v)
+            redshot_native.set_tray_post_action(pa)
             s.config_dirty = true
         },
         .SetFormat(fid) => {
             s.config.default_format = if fid == 1 { "jpg" } else if fid == 2 { "bmp" } else { "png" }
             s.config_dirty = true
         },
+        .SelectDown { x, y, tol } => {
+            if s.doc.hit_test_annotation(x, y, tol) is .Some((idx, handle)) {
+                s.doc.selected_idx = .Some(idx)
+                s.editor_ui.drag_select_handle = handle
+                let sel_ann: redshot_core.Annotation = s.doc.annotations[idx].duplicate()
+                s.color = sel_ann.color
+                s.stroke_width = sel_ann.stroke_width
+                if sel_ann.tool == .Text {
+                    s.text_draft = sel_ann.text.clone()
+                    s.editor_ui.text_draft = sel_ann.text.clone()
+                }
+                s.status_msg = "Selected annotation #${idx + 1u64} — drag to move/resize, Del to delete"
+            } else {
+                s.doc.selected_idx = .None
+                s.editor_ui.drag_select_handle = redshot_core.HIT_NONE
+                s.status_msg = "Click any annotation to select, move, resize, recolor, or delete"
+            }
+        },
+        .SelectMove { dx, dy } => {
+            if s.doc.selected_idx is .Some(idx) {
+                if s.doc.move_annotation(idx, dx, dy) {
+                    s.recomposite()
+                }
+            }
+        },
+        .SelectResize { nx, ny } => {
+            if s.doc.selected_idx is .Some(idx) {
+                if s.doc.resize_annotation(idx, s.editor_ui.drag_select_handle, nx, ny) {
+                    s.recomposite()
+                }
+            }
+        },
         .DragCommit { x0, y0, x1, y1, pts } => {
             let tool: redshot_core.Tool = tool_from_id(s.tool_id)
-            if tool == .Crop {
+            if tool == .Select {
+                // Handled incrementally by SelectDown/SelectMove/SelectResize
+            } else if tool == .Crop {
                 let r = redshot_core.RectI.from_points(x0, y0, x1, y1)
                 if s.doc.apply_crop(r) {
                     s.recomposite()
-                    let copied: bool = s.maybe_auto_copy()
-                    s.status_msg = if copied {
-                        "Cropped to ${s.doc.base_w} x ${s.doc.base_h} (copied)"
-                    } else {
-                        "Cropped to ${s.doc.base_w} x ${s.doc.base_h}"
-                    }
+                    s.status_msg = "Cropped to ${s.doc.base_w} x ${s.doc.base_h}"
                 }
             } else if tool == .StepBadge {
                 let n: u32 = s.doc.next_step_num
@@ -240,10 +428,9 @@ priv fn handle_editor_action(mut s: AppState, move act: redshot_core.EditorActio
                     points: [], text: "", step_num: n, intensity: 0u32,
                 })
                 s.composite_last_annotation()
-                let _ = s.maybe_auto_copy()
                 s.status_msg = "Placed step #${n}"
             } else if tool == .Text {
-                let txt: str = if s.text_draft.is_empty() { "NOTE" } else { s.text_draft.clone() }
+                let txt: str = if s.text_draft.is_empty() { "Note" } else { s.text_draft.clone() }
                 s.doc.add_annotation(redshot_core.Annotation {
                     tool: .Text,
                     x0: x1, y0: y1, x1: x1, y1: y1,
@@ -252,8 +439,7 @@ priv fn handle_editor_action(mut s: AppState, move act: redshot_core.EditorActio
                     points: [], text: move txt, step_num: 0u32, intensity: 0u32,
                 })
                 s.composite_last_annotation()
-                let _ = s.maybe_auto_copy()
-                s.status_msg = "Stamped text callout"
+                s.status_msg = "Stamped TrueType text callout (press V to move/edit)"
             } else {
                 let fh_pts: Vec<redshot_core.Pt> = if tool == .Freehand { move pts } else { [] }
                 let dx: i32 = x1 - x0
@@ -267,8 +453,7 @@ priv fn handle_editor_action(mut s: AppState, move act: redshot_core.EditorActio
                         points: move fh_pts, text: "", step_num: 0u32, intensity: s.censor_strength,
                     })
                     s.composite_last_annotation()
-                    let _ = s.maybe_auto_copy()
-                    s.status_msg = "${s.doc.annotations.len()} annotation(s)"
+                    s.status_msg = "${s.doc.annotations.len()} annotation(s) — V=Select, Ctrl+C=Copy"
                 }
             }
         },
@@ -301,11 +486,18 @@ priv fn run_smoke_test(shot_path: str) -> u8 needs {
             stroke_width: 6u32,
             points: [], text: "", step_num: 1u32, intensity: 0u32,
         })
-        let _ = state.doc.apply_beautify()
-        state.recomposite()
+        state.doc.add_annotation(redshot_core.Annotation {
+            tool: .Text,
+            x0: cx - 60, y0: cy + 120, x1: cx - 60, y1: cy + 120,
+            color: redshot_core.rgb(255u8, 24u8, 64u8),
+            stroke_width: 4u32,
+            points: [], text: "TrueType Callout (Mixed-Case!)", step_num: 0u32, intensity: 0u32,
+        })
     }
     state.open_editor_window(true)
-    state.status_msg = "Smoke verified on ${state.gpu_name} · Pure Blood 0.0.28 UI"
+    let _ = state.doc.apply_beautify_with_fonts(mut state.editor_ui.fonts)
+    state.recomposite()
+    state.status_msg = "Smoke verified · Pure Blood 0.0.30 UI (zero Vulkan)"
     state.sync_editor()
     let fw: u32 = state.editor_ui.win_w.to_u32()
     let fh: u32 = state.editor_ui.win_h.to_u32()
@@ -313,6 +505,199 @@ priv fn run_smoke_test(shot_path: str) -> u8 needs {
     let ok: bool = redshot_core.save_image_file(shot_path, .Png, 95u32, fw, fh, rgba.view_of())
     redshot_native.win_close()
     if ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_smoke_video(out_path: str) -> u8 needs {
+    redshot_native.RedshotSys,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    redshot_native.attach_console()
+    let rect: redshot_core.RectI = redshot_core.RectI { x: 80, y: 80, w: 640, h: 360 }
+    if !redshot_native.video_start(rect, 30u32, true, out_path) {
+        std.sys.Stdio.eprintln("VIDEO_SMOKE_FAIL: video_start returned false")
+        return 1u8
+    }
+    redshot_native.sleep_ms(2200u32)
+    let .Some((frames, dur_ms)) = redshot_native.video_stop() else {
+        std.sys.Stdio.eprintln("VIDEO_SMOKE_FAIL: video_stop returned None")
+        return 1u8
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(out_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = move bytes_opt else {
+        std.sys.Stdio.eprintln("VIDEO_SMOKE_FAIL: output file unreadable")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("VIDEO_SMOKE_OK frames=${frames} duration_ms=${dur_ms} bytes=${bytes.len()} path=${out_path}")
+    if frames >= 20u32 && bytes.len() > 2048u64 { 0u8 } else { 1u8 }
+}
+
+priv fn stdout_line(s: str) needs { std.sys.Stdio } {
+    let _: bool = try {
+        std.sys.Stdio.write_out("${s}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn emit_cli_err(msg: str) -> u8 needs { std.sys.Stdio } {
+    let raw: str = std.json.encode<CliErrOut>(CliErrOut { ok: false, error: msg.clone() })
+    stdout_line(raw)
+    1u8
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(dir) && !dir.is_empty() {
+        let _: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn run_cli_list_windows() -> u8 needs { redshot_native.RedshotSys, std.sys.Stdio } {
+    redshot_native.attach_console()
+    let wins: Vec<redshot_native.WindowEntry> = redshot_native.list_windows()
+    let items: Vec<CliWindowItem> = []
+    for w in wins {
+        items.push(CliWindowItem {
+            title: w.title.clone(),
+            x: w.rect.x,
+            y: w.rect.y,
+            w: w.rect.w,
+            h: w.rect.h,
+        })
+    }
+    let raw: str = std.json.encode<CliListOut>(CliListOut { ok: true, windows: move items })
+    stdout_line(raw)
+    0u8
+}
+
+priv fn run_cli_shot(
+    mode: str,
+    title: str,
+    rect: redshot_core.RectI,
+    out_opt: Option<str>,
+    include_cursor: bool,
+    delay_ms: u32,
+    do_ocr: bool,
+) -> u8 needs {
+    redshot_native.RedshotSys,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    if delay_ms > 0u32 {
+        redshot_native.sleep_ms(delay_ms)
+    }
+    let .Some(cap) = redshot_native.capture_rect(rect, include_cursor) else {
+        return emit_cli_err("Capture failed for rect ${rect.x},${rect.y},${rect.w},${rect.h}")
+    }
+    let cfg: redshot_core.AppConfig = load_config()
+    let out_path: str = if out_opt is .Some(p) && !p.is_empty() {
+        p.clone()
+    } else {
+        let raw_name: str = redshot_core.format_capture_filename_now(title, cfg.default_format)
+        let (_, full_p): (str, str) = redshot_core.resolve_unique_save_path(cfg.save_dir, raw_name)
+        full_p
+    }
+    ensure_parent_dir(out_path)
+    let fmt: redshot_core.ImageFormat = redshot_core.image_format_from_path(out_path)
+    if !redshot_native.save_image(out_path, fmt, cfg.jpeg_quality, cap.w, cap.h, cap.rgba.view_of()) {
+        return emit_cli_err("Failed to save screenshot to ${out_path}")
+    }
+    let ocr_txt: str = if do_ocr {
+        redshot_native.ocr_extract_text(cap.w, cap.h, cap.rgba.view_of())
+    } else {
+        ""
+    }
+    let raw: str = std.json.encode<CliShotOut>(CliShotOut {
+        ok: true,
+        mode: mode.clone(),
+        title: title.clone(),
+        x: rect.x,
+        y: rect.y,
+        w: cap.w,
+        h: cap.h,
+        path: out_path,
+        ocr: ocr_txt,
+    })
+    stdout_line(raw)
+    0u8
+}
+
+priv fn run_cli_record(
+    mode: str,
+    title: str,
+    rect: redshot_core.RectI,
+    out_opt: Option<str>,
+    fps: u32,
+    duration_ms: u32,
+    include_cursor: bool,
+    show_hud: bool,
+    delay_ms: u32,
+) -> u8 needs {
+    redshot_native.RedshotSys,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    if delay_ms > 0u32 {
+        redshot_native.sleep_ms(delay_ms)
+    }
+    let cfg: redshot_core.AppConfig = load_config()
+    let out_path: str = if out_opt is .Some(p) && !p.is_empty() {
+        p.clone()
+    } else {
+        let raw_name: str = redshot_core.format_capture_filename_now(title, "mp4")
+        let (_, full_p): (str, str) = redshot_core.resolve_unique_save_path(cfg.save_dir, raw_name)
+        full_p
+    }
+    ensure_parent_dir(out_path)
+    redshot_native.video_set_show_hud(show_hud)
+    let use_fps: u32 = std.num.clamp<u32>(fps, 15u32, 60u32)
+    if !redshot_native.video_start(rect, use_fps, include_cursor, out_path) {
+        return emit_cli_err("Failed to start video recording for rect ${rect.x},${rect.y},${rect.w},${rect.h}")
+    }
+    redshot_native.sleep_ms(duration_ms)
+    let .Some((frames, dur_ms)) = redshot_native.video_stop() else {
+        return emit_cli_err("Video recording failed to finalize ${out_path}")
+    }
+    let nbytes: u64 = try {
+        let b: Vec<u8> = std.sys.Fs.read(out_path)?
+        b.len()
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if nbytes < 256u64 {
+        return emit_cli_err("Recorded MP4 is empty or unreadable: ${out_path}")
+    }
+    let raw: str = std.json.encode<CliVideoOut>(CliVideoOut {
+        ok: true,
+        mode: mode.clone(),
+        title: title.clone(),
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        fps: use_fps,
+        frames: frames,
+        duration_ms: dur_ms,
+        bytes: nbytes,
+        path: out_path,
+    })
+    stdout_line(raw)
+    0u8
 }
 
 pub fn main() -> u8 {
@@ -326,18 +711,43 @@ pub fn main() -> u8 {
         let do_update: bool = false
         let do_update_yes: bool = false
         let do_check_update: bool = false
+        let cli_delay_ms: u32 = 0u32
         let oneshot_mode: Option<redshot_core.CaptureMode> = .None
         let oneshot_ocr: bool = false
+        let oneshot_record: bool = false
         let smoke_shot: Option<str> = .None
+        let smoke_video: Option<str> = .None
+        let video_worker_shm: Option<str> = .None
+        let open_file_arg: Option<str> = .None
+        let do_list_windows: bool = false
+        let cli_shot_win: Option<str> = .None
+        let cli_shot_rect: Option<str> = .None
+        let cli_rec_win: Option<str> = .None
+        let cli_rec_rect: Option<str> = .None
+        let cli_out: Option<str> = .None
+        let cli_duration_ms: u32 = 3000u32
+        let cli_fps: u32 = 30u32
+        let cli_cursor: bool = false
+        let cli_show_hud: bool = false
+        let cli_ocr: bool = false
         let i: u64 = 0u64
         while i < args.len() {
             let a: str = args[i]
             if a == "--help" || a == "-h" {
-                std.sys.Stdio.eprintln("Redshot v${redshot_core.APP_VERSION} — Native Blood 0.0.28 + Vulkan Screenshot Editor")
-                std.sys.Stdio.eprintln("Usage: redshot [--tray | --region | --window | --full | --ocr | --update | --check-update | --version]")
+                redshot_native.attach_console()
+                stdout_line("Redshot v${redshot_core.APP_VERSION} — Native Blood Screenshot & Video Capture Tool")
+                stdout_line("Interactive: redshot [--tray | --region | --window | --full | --ocr | --record | --delay <sec> | --open <file>]")
+                stdout_line("Agent / CLI (headless JSON output on stdout, zero editor/HUD):")
+                stdout_line("  redshot --list-windows")
+                stdout_line("  redshot --shot-window <title-substr> [--out <file.png>] [--cursor] [--ocr] [--delay <sec>]")
+                stdout_line("  redshot --shot-rect <x,y,w,h>        [--out <file.png>] [--cursor] [--ocr] [--delay <sec>]")
+                stdout_line("  redshot --record-window <title>      [--out <file.mp4>] [--duration <sec>] [--fps <30|60>] [--cursor] [--no-hud|--hud]")
+                stdout_line("  redshot --record-rect <x,y,w,h>      [--out <file.mp4>] [--duration <sec>] [--fps <30|60>] [--cursor] [--no-hud|--hud]")
+                stdout_line("Maintenance: redshot [--update [--yes] | --check-update | --version]")
                 return 0u8
             } else if a == "--version" || a == "-V" {
-                std.sys.Stdio.eprintln("redshot ${redshot_core.APP_VERSION}")
+                redshot_native.attach_console()
+                stdout_line("redshot ${redshot_core.APP_VERSION}")
                 return 0u8
             } else if a == "--update" {
                 do_update = true
@@ -354,18 +764,110 @@ pub fn main() -> u8 {
             } else if a == "--full" {
                 oneshot_mode = .Some(.FullScreen)
             } else if a == "--ocr" {
-                oneshot_mode = .Some(.Region)
+                cli_ocr = true
                 oneshot_ocr = true
+            } else if a == "--record" {
+                oneshot_record = true
+            } else if a == "--list-windows" {
+                do_list_windows = true
+            } else if a == "--shot-window" && i + 1u64 < args.len() {
+                cli_shot_win = .Some(args[i + 1u64].clone())
+                i += 1u64
+            } else if a == "--shot-rect" && i + 1u64 < args.len() {
+                cli_shot_rect = .Some(args[i + 1u64].clone())
+                i += 1u64
+            } else if a == "--record-window" && i + 1u64 < args.len() {
+                cli_rec_win = .Some(args[i + 1u64].clone())
+                i += 1u64
+            } else if a == "--record-rect" && i + 1u64 < args.len() {
+                cli_rec_rect = .Some(args[i + 1u64].clone())
+                i += 1u64
+            } else if (a == "--out" || a == "-o") && i + 1u64 < args.len() {
+                cli_out = .Some(args[i + 1u64].clone())
+                i += 1u64
+            } else if (a == "--duration" || a == "-d") && i + 1u64 < args.len() {
+                if redshot_core.parse_duration_ms(args[i + 1u64]) is .Some(dms) {
+                    cli_duration_ms = dms
+                }
+                i += 1u64
+            } else if a == "--fps" && i + 1u64 < args.len() {
+                let fv: u64 = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 30u64, std.Overflow { .. } => 30u64 }
+                cli_fps = std.num.clamp<u64>(fv, 15u64, 60u64).to_u32()
+                i += 1u64
+            } else if a == "--cursor" {
+                cli_cursor = true
+            } else if a == "--no-hud" {
+                cli_show_hud = false
+            } else if a == "--hud" {
+                cli_show_hud = true
+            } else if a == "--delay" && i + 1u64 < args.len() {
+                if redshot_core.parse_duration_ms(args[i + 1u64]) is .Some(dms) {
+                    cli_delay_ms = std.num.min<u32>(30_000u32, dms)
+                }
+                i += 1u64
+            } else if a == "--open" && i + 1u64 < args.len() {
+                open_file_arg = .Some(args[i + 1u64].clone())
+                i += 1u64
             } else if a == "--bench-prtscn" {
                 bench_overlay = true
             } else if a == "--smoke-screenshot" && i + 1u64 < args.len() {
                 smoke_shot = .Some(args[i + 1u64].clone())
                 i += 1u64
+            } else if a == "--smoke-video" && i + 1u64 < args.len() {
+                smoke_video = .Some(args[i + 1u64].clone())
+                i += 1u64
+            } else if a == "--video-worker" && i + 1u64 < args.len() {
+                video_worker_shm = .Some(args[i + 1u64].clone())
+                i += 1u64
             }
             i += 1u64
         }
 
+        // Isolated short-lived video recording worker process (100% OS handle/RAM/VRAM reclaim on exit!)
+        if video_worker_shm is .Some(shm) {
+            return if redshot_native.video_run_worker(shm) { 0u8 } else { 1u8 }
+        }
+        redshot_native.video_set_worker_mode(true)
+
+        // Non-interactive Agent / Automation CLI modes (JSON on stdout, zero editor/tray hijack)
+        if do_list_windows {
+            return run_cli_list_windows()
+        }
+        if cli_shot_win is .Some(q) {
+            redshot_native.attach_console()
+            let .Some(win) = redshot_native.find_window(q) else {
+                return emit_cli_err("No visible window matching '${q}'")
+            }
+            return run_cli_shot("shot-window", win.title, win.rect, cli_out, cli_cursor, cli_delay_ms, cli_ocr)
+        }
+        if cli_shot_rect is .Some(spec) {
+            redshot_native.attach_console()
+            let .Some(rect) = redshot_core.parse_rect_spec(spec) else {
+                return emit_cli_err("Invalid rect '${spec}' (expected x,y,w,h with w,h >= 4)")
+            }
+            return run_cli_shot("shot-rect", "Region", rect, cli_out, cli_cursor, cli_delay_ms, cli_ocr)
+        }
+        if cli_rec_win is .Some(q) {
+            redshot_native.attach_console()
+            let .Some(win) = redshot_native.find_window(q) else {
+                return emit_cli_err("No visible window matching '${q}'")
+            }
+            return run_cli_record("record-window", win.title, win.rect, cli_out, cli_fps, cli_duration_ms, cli_cursor, cli_show_hud, cli_delay_ms)
+        }
+        if cli_rec_rect is .Some(spec) {
+            redshot_native.attach_console()
+            let .Some(rect) = redshot_core.parse_rect_spec(spec) else {
+                return emit_cli_err("Invalid rect '${spec}' (expected x,y,w,h with w,h >= 16)")
+            }
+            return run_cli_record("record-rect", "Region", rect, cli_out, cli_fps, cli_duration_ms, cli_cursor, cli_show_hud, cli_delay_ms)
+        }
+        // Preserve interactive `--ocr` flag behavior when used standalone
+        if oneshot_ocr && oneshot_mode is .None {
+            oneshot_mode = .Some(.Region)
+        }
+
         if do_check_update {
+            redshot_native.attach_console()
             if redshot_native.check_latest_release_tag() is .Some(tag) {
                 if redshot_core.is_newer_version(redshot_core.APP_VERSION, tag) {
                     std.sys.Stdio.eprintln("Update available: v${redshot_core.APP_VERSION} -> ${tag} (run `redshot --update`)")
@@ -379,6 +881,7 @@ pub fn main() -> u8 {
         }
 
         if do_update {
+            redshot_native.attach_console()
             let outcome: redshot_native.UpdateOutcome = if do_update_yes {
                 if redshot_native.check_latest_release_tag() is .Some(tag) {
                     if redshot_core.is_newer_version(redshot_core.APP_VERSION, tag) {
@@ -413,8 +916,9 @@ pub fn main() -> u8 {
         }
 
         if bench_overlay {
-            let (t_show, t_s1, t_full): (f64, f64, f64) = redshot_native.bench_region_overlay()
-            std.sys.Stdio.eprintln("PRTSCN_FIRST_PAINT_MS=${t_show} STAGE1_ACTIVE_MON_MS=${t_s1} FULL_DUAL_FROZEN_MS=${t_full}")
+            redshot_native.attach_console()
+            let (t_show, t_cap, t_full): (f64, f64, f64) = redshot_native.bench_region_overlay()
+            std.sys.Stdio.eprintln("FROZEN_FIRST_PAINT_MS=${t_show} CAPTURE_AND_DIM_MS=${t_cap} TOTAL_FROZEN_MS=${t_full}")
             return 0u8
         }
 
@@ -422,13 +926,37 @@ pub fn main() -> u8 {
             return run_smoke_test(sp)
         }
 
+        if smoke_video is .Some(vp) {
+            return run_smoke_video(vp)
+        }
+
+        if oneshot_record {
+            let state: AppState = AppState.new(load_config())
+            let _ = redshot_native.tray_start()
+            defer {
+                if redshot_native.video_is_recording() {
+                    let _ = redshot_native.video_stop()
+                }
+                redshot_native.tray_stop()
+            }
+            state.toggle_video_recording()
+            while redshot_native.video_is_recording() {
+                let (cmd, _): (i32, i32) = redshot_native.wait_command(250u32)
+                if cmd == redshot_native.CMD_TOGGLE_RECORD || cmd == redshot_native.CMD_QUIT {
+                    state.toggle_video_recording()
+                    break
+                }
+            }
+            return 0u8
+        }
+
         if oneshot_mode is .Some(cap_mode) {
             let state: AppState = AppState.new(load_config())
-            state.run_capture(cap_mode, oneshot_ocr)
+            state.run_capture(cap_mode, oneshot_ocr, cli_delay_ms)
             while redshot_native.win_is_open() && !state.quit_requested {
-                let (ev, a0, a1): (i32, i32, i32) = redshot_native.win_wait_event()
+                let (ev, a0, a1, a2, a3): (i32, i32, i32, i32, i32) = redshot_native.win_wait_event()
                 if ev != redshot_core.WIN_EV_NONE {
-                    let act: redshot_core.EditorAction = state.editor_ui.handle_raw_event(state.tool_id, ev, a0, a1)
+                    let act: redshot_core.EditorAction = state.editor_ui.handle_raw_event_ext(state.tool_id, ev, a0, a1, a2, a3)
                     handle_editor_action(mut state, move act)
                 }
             }
@@ -443,14 +971,25 @@ pub fn main() -> u8 {
         }
         defer redshot_native.single_instance_release()
 
-        let state: AppState = AppState.new(load_config())
+        let cfg: redshot_core.AppConfig = load_config()
+        redshot_native.set_tray_post_action(post_action_to_i32(cfg.post_action))
+        let state: AppState = AppState.new(cfg)
         let _ = redshot_native.tray_start()
         defer {
-            state.close_editor_to_tray()
+            if redshot_native.video_is_recording() {
+                let _ = redshot_native.video_stop()
+            }
+            state.close_editor_to_tray(true)
             redshot_native.tray_stop()
         }
 
-        if !start_in_tray {
+        if open_file_arg is .Some(fpath) {
+            state.open_editor_window(false)
+            if redshot_native.load_image_file(fpath) is .Some(cap) {
+                let _ = state.load_capture_into_doc(move cap, "Opened")
+                state.sync_editor()
+            }
+        } else if !start_in_tray {
             state.open_editor_window(false)
         }
 
@@ -466,13 +1005,13 @@ pub fn main() -> u8 {
                     handle_tray_cmd(mut state, cmd, arg)
                     continue
                 }
-                let (ev, a0, a1): (i32, i32, i32) = redshot_native.win_wait_event()
+                let (ev, a0, a1, a2, a3): (i32, i32, i32, i32, i32) = redshot_native.win_wait_event()
                 if ev != redshot_core.WIN_EV_NONE {
-                    let act: redshot_core.EditorAction = state.editor_ui.handle_raw_event(state.tool_id, ev, a0, a1)
+                    let act: redshot_core.EditorAction = state.editor_ui.handle_raw_event_ext(state.tool_id, ev, a0, a1, a2, a3)
                     handle_editor_action(mut state, move act)
                 }
             } else {
-                // PURE LAZY TRAY MODE: ZERO GPU / VULKAN / UI FONTS LOADED (~3-5 MB RAM, 0% CPU!)
+                // Lightweight idle tray mode: UI fonts, framebuffer & clean captures released!
                 let (cmd, arg): (i32, i32) = redshot_native.wait_command(2000u32)
                 if cmd != redshot_native.CMD_NONE {
                     handle_tray_cmd(mut state, cmd, arg)

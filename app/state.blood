@@ -1,7 +1,7 @@
 namespace redshot_app
 
 // ============================================================================
-// Redshot v0.4.0 State, Config, Auto-Copy Clipboard, Capture & Pure-Blood UI
+// Redshot v0.5.0 State, Config, Capture, TrueType Composite & Export Pipeline
 // ============================================================================
 
 pub struct AppState {
@@ -9,7 +9,6 @@ pub struct AppState {
     pub config_dirty: bool
     pub doc: redshot_core.EditorDoc
     pub editor_ui: redshot_core.EditorUi
-    pub gpu_name: str
     pub is_smoke: bool
 
     pub tool_id: i32
@@ -24,6 +23,7 @@ pub struct AppState {
 
     pub zoom_fit: bool
     pub zoom_pct: i32
+    pub recording_path: str
     pub status_msg: str
     pub quit_requested: bool
 }
@@ -92,6 +92,7 @@ pub fn tool_from_id(id: i32) -> redshot_core.Tool {
     else if id == 9 { .Pixelate }
     else if id == 10 { .Text }
     else if id == 11 { .Crop }
+    else if id == 12 { .Select }
     else { .Arrow }
 }
 
@@ -122,19 +123,19 @@ pub fn AppState.new(cfg: redshot_core.AppConfig) -> AppState {
         config_dirty: false,
         doc: redshot_core.EditorDoc.empty(),
         editor_ui: redshot_core.EditorUi.new(redshot_core.UiFonts.empty(), 1220, 780),
-        gpu_name: "Vulkan",
         is_smoke: false,
         tool_id: 0,
         color: redshot_core.rgb(255u8, 24u8, 64u8),
         stroke_width: 4u32,
         censor_strength: 12u32,
-        text_draft: "NOTE",
+        text_draft: "Note",
         rendered_rgba: [],
         rendered_w: 0u32,
         rendered_h: 0u32,
         zoom_fit: true,
         zoom_pct: 100,
-        status_msg: "Ready — PrintScreen (Region) · Auto-Copy ON · Ctrl+Shift+O (Local OCR)",
+        recording_path: "",
+        status_msg: "Ready — PrintScreen (Region) · Ctrl+Shift+R (Record MP4) · V=Select · Wheel=Zoom · Ctrl+O/V=Open/Paste",
         quit_requested: false,
     }
 }
@@ -145,7 +146,7 @@ pub fn AppState.recomposite(mut s: AppState) needs { redshot_native.RedshotSys }
         s.rendered_w = 0u32
         s.rendered_h = 0u32
     } else {
-        s.rendered_rgba = redshot_core.composite_document(s.doc)
+        s.rendered_rgba = redshot_core.composite_document_with_fonts(s.doc, mut s.editor_ui.fonts)
         s.rendered_w = s.doc.base_w
         s.rendered_h = s.doc.base_h
     }
@@ -154,7 +155,7 @@ pub fn AppState.recomposite(mut s: AppState) needs { redshot_native.RedshotSys }
     }
 }
 
-/// Fast incremental rasterize for newly appended annotations (zero full-frame copy!).
+/// Fast incremental rasterize for newly appended annotations (using TrueType fonts!).
 pub fn AppState.composite_last_annotation(mut s: AppState) needs { redshot_native.RedshotSys } {
     let n_anns: u64 = s.doc.annotations.len()
     if n_anns == 0u64 || s.rendered_w != s.doc.base_w || s.rendered_h != s.doc.base_h || s.rendered_rgba.len() != s.doc.base_rgba.len() {
@@ -163,13 +164,43 @@ pub fn AppState.composite_last_annotation(mut s: AppState) needs { redshot_nativ
     }
     let ann: redshot_core.Annotation = s.doc.annotations[n_anns - 1u64].duplicate()
     let total: u64 = s.rendered_rgba.len()
-    redshot_core.rasterize_annotation(mut s.rendered_rgba.items.slice_mut(0u64, total), s.rendered_w, s.rendered_h, ann)
+    redshot_core.rasterize_annotation_with_fonts(
+        mut s.rendered_rgba.items.slice_mut(0u64, total),
+        s.rendered_w,
+        s.rendered_h,
+        ann,
+        mut s.editor_ui.fonts,
+    )
     if redshot_native.win_is_open() {
         s.editor_ui.set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     }
 }
 
-priv fn AppState.build_view_model(s: AppState) -> redshot_core.EditorViewModel needs { redshot_native.RedshotSys } {
+priv fn AppState.selected_overlay_info(s: AppState) -> (bool, Option<redshot_core.RectI>, Vec<redshot_core.Pt>) {
+    let .Some(si) = s.doc.selected_idx else {
+        return (false, .None, [])
+    }
+    if si >= s.doc.annotations.len() {
+        return (false, .None, [])
+    }
+    let a: redshot_core.Annotation = s.doc.annotations[si].duplicate()
+    let b: redshot_core.RectI = a.bounds()
+    let handles: Vec<redshot_core.Pt> = []
+    if a.tool == .Arrow || a.tool == .Line {
+        handles.push(redshot_core.Pt { x: a.x0, y: a.y0 })
+        handles.push(redshot_core.Pt { x: a.x1, y: a.y1 })
+    } else if a.tool == .Rectangle || a.tool == .FilledRect || a.tool == .Ellipse ||
+              a.tool == .Highlight || a.tool == .Blur || a.tool == .Pixelate {
+        handles.push(redshot_core.Pt { x: b.x, y: b.y })
+        handles.push(redshot_core.Pt { x: b.x + b.w, y: b.y })
+        handles.push(redshot_core.Pt { x: b.x, y: b.y + b.h })
+        handles.push(redshot_core.Pt { x: b.x + b.w, y: b.y + b.h })
+    }
+    (true, .Some(b), move handles)
+}
+
+pub fn AppState.build_view_model(s: AppState) -> redshot_core.EditorViewModel needs { redshot_native.RedshotSys } {
+    let (has_sel, sel_b, sel_h): (bool, Option<redshot_core.RectI>, Vec<redshot_core.Pt>) = s.selected_overlay_info()
     redshot_core.EditorViewModel {
         tool_id: s.tool_id,
         color_rgba: rgba_to_u32(s.color),
@@ -178,18 +209,27 @@ priv fn AppState.build_view_model(s: AppState) -> redshot_core.EditorViewModel n
         can_undo: s.doc.can_undo(),
         can_redo: s.doc.can_redo(),
         has_anns: !s.doc.annotations.is_empty(),
+        has_selection: has_sel,
+        sel_bounds: sel_b,
+        sel_handles: move sel_h,
         zoom_fit: s.zoom_fit,
         zoom_pct: s.zoom_pct,
         post_act: post_action_to_i32(s.config.post_action),
         fmt_id: redshot_core.image_format_id(redshot_core.image_format_from_str(s.config.default_format)),
+        jpeg_quality: s.config.jpeg_quality,
+        delay_ms: s.config.capture_delay_ms,
+        video_fps: s.config.video_fps,
+        recording: if s.is_smoke { false } else { redshot_native.video_is_recording() },
         inc_cur: s.config.include_cursor,
         play_snd: s.config.play_sound,
         autostart: s.config.start_with_windows,
         auto_copy: s.config.auto_copy_clipboard,
+        min_to_tray: s.config.minimize_to_tray,
         prtscn_ok: if s.is_smoke { true } else { redshot_native.prtscn_registered() },
+        dirty: s.doc.dirty,
+        save_dir: s.config.save_dir.clone(),
         status_txt: s.status_msg.clone(),
         text_draft: s.text_draft.clone(),
-        gpu_name: s.gpu_name.clone(),
     }
 }
 
@@ -206,7 +246,12 @@ pub fn AppState.sync_editor(mut s: AppState) needs { redshot_native.RedshotSys }
     )
 }
 
-pub fn AppState.open_editor_window(mut s: AppState, hidden_smoke: bool) needs { redshot_native.RedshotSys, std.sys.Fs } {
+pub fn AppState.open_editor_window(mut s: AppState, hidden_smoke: bool) needs {
+    redshot_native.RedshotSys,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
     let x: i32 = if s.config.window_has_placement { s.config.window_x } else { 0 }
     let y: i32 = if s.config.window_has_placement { s.config.window_y } else { 0 }
     let w: i32 = if s.config.window_has_placement { s.config.window_w } else { 1220 }
@@ -222,17 +267,26 @@ pub fn AppState.open_editor_window(mut s: AppState, hidden_smoke: bool) needs { 
         title: APP_WINDOW_TITLE,
     })
     let (cw, ch): (i32, i32) = redshot_native.win_get_size() ?? (w, h)
-    s.gpu_name = redshot_native.win_gpu_name()
-    // Lazily load system TrueType UI fonts ONLY while editor window is open!
+    let dpi: i32 = redshot_native.win_get_dpi()
     s.editor_ui = redshot_core.EditorUi.new(redshot_core.UiFonts.load_system(), cw, ch)
-    if s.rendered_w > 0u32 && s.rendered_h > 0u32 && !s.rendered_rgba.is_empty() {
-        s.editor_ui.set_image(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
+    s.editor_ui.set_dpi(dpi)
+    if s.doc.has_image() {
+        s.recomposite()
     }
     s.sync_editor()
 }
 
-pub fn AppState.close_editor_to_tray(mut s: AppState) needs { redshot_native.RedshotSys, std.sys.Env, std.sys.Fs } {
+pub fn AppState.close_editor_to_tray(mut s: AppState, release_doc: bool) needs {
+    redshot_native.RedshotSys,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
     if redshot_native.win_is_open() {
+        // Auto-copy final edited screenshot once on close (no per-stroke UI freeze!)
+        if s.config.auto_copy_clipboard && s.doc.has_image() && s.doc.dirty {
+            let _ = s.maybe_auto_copy()
+        }
         if redshot_native.win_get_placement() is .Some((x, y, w, h, maxd)) {
             s.config.window_has_placement = true
             s.config.window_x = x
@@ -243,13 +297,39 @@ pub fn AppState.close_editor_to_tray(mut s: AppState) needs { redshot_native.Red
             s.config_dirty = true
         }
         redshot_native.win_close()
-        // Release UI fonts, framebuffer & scaled canvas cache so idle tray RAM stays ~3-5 MB!
+        // Release UI fonts, framebuffer, scaled canvas cache & rendered copy!
         s.editor_ui = redshot_core.EditorUi.new(redshot_core.UiFonts.empty(), 64, 64)
+        s.rendered_rgba = []
+        s.rendered_w = 0u32
+        s.rendered_h = 0u32
+    }
+    if release_doc {
+        s.doc.release_memory()
     }
     if s.config_dirty {
         save_config(s.config)
         s.config_dirty = false
     }
+}
+
+pub fn AppState.load_capture_into_doc(mut s: AppState, move cap: redshot_native.CaptureResult, msg_prefix: str) -> bool needs {
+    redshot_native.RedshotSys,
+    std.sys.Process,
+} {
+    if s.doc.has_image() && s.doc.dirty && !s.doc.annotations.is_empty() && redshot_native.win_is_open() {
+        if !redshot_native.confirm_dialog("Unsaved Annotations", "Replace the current edited image? Unsaved annotations will be discarded.") {
+            return false
+        }
+    }
+    let cw: u32 = cap.w
+    let ch: u32 = cap.h
+    s.doc = redshot_core.EditorDoc.from_capture(cw, ch, move cap.rgba, cap.title)
+    s.zoom_fit = true
+    s.zoom_pct = 100
+    s.editor_ui.reset_pan()
+    s.recomposite()
+    s.status_msg = "${msg_prefix} ${cw} x ${ch}"
+    true
 }
 
 pub fn AppState.export_copy_clipboard(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys, std.sys.Env, std.sys.Process } {
@@ -268,7 +348,6 @@ pub fn AppState.export_copy_clipboard(mut s: AppState, notify: bool) -> bool nee
     ok
 }
 
-/// Automatically copies the current composited image to clipboard when `auto_copy_clipboard` is enabled.
 pub fn AppState.maybe_auto_copy(mut s: AppState) -> bool needs { redshot_native.RedshotSys, std.sys.Env, std.sys.Process } {
     if !s.config.auto_copy_clipboard || s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
         return false
@@ -276,7 +355,13 @@ pub fn AppState.maybe_auto_copy(mut s: AppState) -> bool needs { redshot_native.
     redshot_native.copy_image_to_clipboard(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
 }
 
-pub fn AppState.export_ocr_clipboard(mut s: AppState, notify: bool) -> bool needs { redshot_native.RedshotSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn AppState.export_ocr_clipboard(mut s: AppState, notify: bool) -> bool needs {
+    redshot_native.RedshotSys,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
     if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
         return false
     }
@@ -303,9 +388,9 @@ pub fn AppState.export_pin(mut s: AppState, notify: bool) -> bool needs { redsho
     }
     let ok: bool = redshot_native.pin_to_screen(s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     if ok {
-        s.status_msg = "Pinned ${s.rendered_w} x ${s.rendered_h} (drag to move, wheel=opacity, right-click=close)"
+        s.status_msg = "Pinned ${s.rendered_w} x ${s.rendered_h} (wheel=opacity, Ctrl+wheel=resize, right-click=close)"
         if notify {
-            redshot_native.tray_notify("Redshot Pin", "Pinned to screen (scroll=opacity, right-click=close)")
+            redshot_native.tray_notify("Redshot Pin", "Pinned to screen (wheel=opacity, Ctrl+wheel=resize)")
         }
     }
     ok
@@ -338,13 +423,17 @@ pub fn AppState.run_update_check(mut s: AppState, relaunch_tray: bool) needs {
     }
 }
 
-pub fn AppState.export_quick_save(mut s: AppState, notify: bool) -> Option<str> needs { redshot_native.RedshotSys, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+pub fn AppState.export_quick_save(mut s: AppState, notify: bool) -> Option<str> needs {
+    redshot_native.RedshotSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+} {
     if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
         return .None
     }
-    let fname: str = redshot_core.format_capture_filename_now(s.doc.source_title, s.config.default_format)
-    let dir: str = s.config.save_dir
-    let full_path: str = if dir.is_empty() { fname.clone() } else { redshot_core.join_path(dir, fname) }
+    let raw_name: str = redshot_core.format_capture_filename_now(s.doc.source_title, s.config.default_format)
+    let (fname, full_path): (str, str) = redshot_core.resolve_unique_save_path(s.config.save_dir, raw_name)
     let fmt: redshot_core.ImageFormat = redshot_core.image_format_from_str(s.config.default_format)
     let ok: bool = redshot_native.save_image(full_path, fmt, s.config.jpeg_quality, s.rendered_w, s.rendered_h, s.rendered_rgba.view_of())
     if ok {
@@ -360,7 +449,12 @@ pub fn AppState.export_quick_save(mut s: AppState, notify: bool) -> Option<str> 
     }
 }
 
-pub fn AppState.export_save_as(mut s: AppState) -> bool needs { redshot_native.RedshotSys, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+pub fn AppState.export_save_as(mut s: AppState) -> bool needs {
+    redshot_native.RedshotSys,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+} {
     if s.rendered_rgba.is_empty() || s.rendered_w == 0u32 || s.rendered_h == 0u32 {
         return false
     }
@@ -377,7 +471,7 @@ pub fn AppState.export_save_as(mut s: AppState) -> bool needs { redshot_native.R
     ok
 }
 
-pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode, force_ocr: bool) needs {
+pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode, force_ocr: bool, override_delay_ms: u32) needs {
     redshot_native.RedshotSys,
     std.sys.Clock,
     std.sys.Env,
@@ -385,8 +479,18 @@ pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode, for
     std.sys.Process,
 } {
     let was_open: bool = redshot_native.win_is_open()
+    if was_open && s.doc.has_image() && s.doc.dirty && !s.doc.annotations.is_empty() {
+        if !redshot_native.confirm_dialog("Unsaved Annotations", "Start a new capture? Unsaved annotations on the current screenshot will be discarded.") {
+            return
+        }
+    }
     if was_open {
-        s.close_editor_to_tray()
+        s.close_editor_to_tray(false)
+    }
+
+    let delay: u32 = if override_delay_ms > 0u32 { override_delay_ms } else { s.config.capture_delay_ms }
+    if delay > 0u32 {
+        redshot_native.sleep_ms(delay)
     }
 
     let cap_opt: Option<redshot_native.CaptureResult> = match mode {
@@ -433,20 +537,20 @@ pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode, for
     s.doc = redshot_core.EditorDoc.from_capture(cw, ch, move cap.rgba, cap.title)
     s.zoom_fit = true
     s.zoom_pct = 100
+    s.editor_ui.reset_pan()
     s.recomposite()
 
     if force_ocr {
         let _ = s.export_ocr_clipboard(true)
-        if was_open { s.open_editor_window(false) }
+        if was_open { s.open_editor_window(false) } else { s.close_editor_to_tray(true) }
         return
     }
 
-    // Automatically copy finished screenshot to clipboard immediately!
     let auto_copied: bool = s.maybe_auto_copy()
     s.status_msg = if auto_copied {
-        "Captured ${cw} x ${ch} (copied to clipboard) — Annotate, G=Beautify, O=OCR, Ctrl+P=Pin"
+        "Captured ${cw} x ${ch} (copied) — V=Select, G=Beautify, O=OCR, Ctrl+P=Pin, Wheel=Zoom"
     } else {
-        "Captured ${cw} x ${ch} — Annotate, G=Beautify, O=OCR, Ctrl+P=Pin, Ctrl+C=Copy"
+        "Captured ${cw} x ${ch} — V=Select, G=Beautify, O=OCR, Ctrl+P=Pin, Ctrl+C=Copy"
     }
 
     let action: redshot_core.PostCaptureAction = redshot_core.parse_post_action(s.config.post_action)
@@ -467,30 +571,87 @@ pub fn AppState.run_capture(mut s: AppState, mode: redshot_core.CaptureMode, for
         } else {
             let _ = s.export_copy_clipboard(true)
         }
-        if was_open { s.open_editor_window(false) }
+        if was_open { s.open_editor_window(false) } else { s.close_editor_to_tray(true) }
     } else if dest == redshot_native.DEST_OCR_CLIPBOARD {
         let _ = s.export_ocr_clipboard(true)
-        if was_open { s.open_editor_window(false) }
+        if was_open { s.open_editor_window(false) } else { s.close_editor_to_tray(true) }
     } else if dest == redshot_native.DEST_PIN_TO_SCREEN {
         let _ = s.export_pin(true)
-        if was_open { s.open_editor_window(false) }
+        if was_open { s.open_editor_window(false) } else { s.close_editor_to_tray(true) }
     } else if dest == redshot_native.DEST_QUICKSAVE {
         let _ = s.export_quick_save(true)
-        if was_open { s.open_editor_window(false) }
+        if was_open { s.open_editor_window(false) } else { s.close_editor_to_tray(true) }
     } else if dest == redshot_native.DEST_COPY_AND_SAVE {
         if !auto_copied {
             let _ = s.export_copy_clipboard(false)
         }
         let _ = s.export_quick_save(false)
         redshot_native.tray_notify("Redshot", "Copied & saved ${cw} x ${ch}")
-        if was_open { s.open_editor_window(false) }
+        if was_open { s.open_editor_window(false) } else { s.close_editor_to_tray(true) }
     } else if dest == redshot_native.DEST_SAVE_AS {
         let _ = s.export_save_as()
-        if was_open { s.open_editor_window(false) }
+        if was_open { s.open_editor_window(false) } else { s.close_editor_to_tray(true) }
     } else if dest == redshot_native.DEST_SAVE_OPEN_FOLDER {
         let _ = s.export_quick_save(false)
         redshot_native.open_folder(s.config.save_dir)
+        if !was_open { s.close_editor_to_tray(true) }
     } else {
+        if was_open { s.open_editor_window(false) } else { s.close_editor_to_tray(true) }
+    }
+}
+
+pub fn AppState.toggle_video_recording(mut s: AppState) needs {
+    redshot_native.RedshotSys,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+} {
+    if redshot_native.video_is_recording() {
+        let stats_opt: Option<(u32, u32)> = redshot_native.video_stop()
+        let saved_path: str = s.recording_path.clone()
+        s.recording_path = ""
+        let fname: str = try {
+            std.path.file_name(saved_path)?
+        } catch {
+            std.NotFound { .. } => saved_path.clone(),
+        }
+        if stats_opt is .Some((frames, dur_ms)) {
+            let secs: u32 = dur_ms / 1000u32
+            let tenths: u32 = (dur_ms % 1000u32) / 100u32
+            s.status_msg = "Saved MP4 ${fname} (${frames} frames, ${secs}.${tenths}s)"
+            redshot_native.tray_notify("Redshot Video Saved", "${saved_path} (${frames} frames, ${secs}.${tenths}s)")
+        } else {
+            s.status_msg = "Stopped video recording"
+        }
+        s.sync_editor()
+        return
+    }
+
+    let was_open: bool = redshot_native.win_is_open()
+    if was_open {
+        s.close_editor_to_tray(false)
+    }
+
+    let .Some(rect) = redshot_native.select_region_rect() else {
+        if was_open { s.open_editor_window(false) }
+        return
+    }
+
+    if !s.config.save_dir.is_empty() {
+        let _: bool = try { std.sys.Fs.make_dir_all(s.config.save_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let raw_name: str = redshot_core.format_capture_filename_now("video", "mp4")
+    let (fname, full_path): (str, str) = redshot_core.resolve_unique_save_path(s.config.save_dir, raw_name)
+    let fps: u32 = if s.config.video_fps == 60u32 { 60u32 } else { 30u32 }
+
+    if redshot_native.video_start(rect, fps, true, full_path) {
+        s.recording_path = full_path.clone()
+        s.status_msg = "Recording ${rect.w}x${rect.h} @ ${fps}fps -> ${fname} (Ctrl+Shift+R or Stop pill to finish)"
+        redshot_native.tray_notify("Redshot Recording", "${rect.w}x${rect.h} @ ${fps}fps — press Ctrl+Shift+R or click Stop to save MP4")
+    } else {
+        s.status_msg = "Video recording failed to start (verify display / encoder availability)"
+        redshot_native.tray_notify("Redshot Video Error", "Failed to start MP4 recording")
         if was_open { s.open_editor_window(false) }
     }
 }

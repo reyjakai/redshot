@@ -2,7 +2,7 @@
 param(
     [string]$OutExe = "redshot.exe",
     [string]$IconPath = "assets\redshot.ico",
-    [string]$Version = "0.4.3"
+    [string]$Version = "0.5.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,7 +53,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "reyjakai"
-            VALUE "FileDescription", "Redshot - Native Blood + Vulkan Screenshot & Annotation Editor"
+            VALUE "FileDescription", "Redshot - Native Blood Screenshot & Annotation Editor"
             VALUE "FileVersion", "$Version.0"
             VALUE "InternalName", "redshot"
             VALUE "LegalCopyright", "Copyright (c) 2026 reyjakai (MIT License)"
@@ -76,7 +76,7 @@ $manifestXml = @"
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
   <assemblyIdentity version="$Version.0" processorArchitecture="amd64" name="reyjakai.Redshot" type="win32"/>
-  <description>Redshot - Native Blood + Vulkan Screenshot and Annotation Editor</description>
+  <description>Redshot - Native Blood Screenshot and Annotation Editor</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -122,11 +122,10 @@ public static class PeResourceEmbedder {
             uint dataSize = BitConverter.ToUInt32(raw, off);
             uint hdrSize = BitConverter.ToUInt32(raw, off + 4);
             if (hdrSize < 8 || off + (long)hdrSize + (long)dataSize > raw.Length) break;
-            // After dataSize (4) + hdrSize (4), Type is either 0xFFFF + uint16 id or UTF-16 string
             if (dataSize > 0 && off + 12 <= raw.Length) {
                 ushort tMark = BitConverter.ToUInt16(raw, off + 8);
                 ushort tId = BitConverter.ToUInt16(raw, off + 10);
-                if (tMark == 0xFFFF && tId == 16) { // RT_VERSION
+                if (tMark == 0xFFFF && tId == 16) {
                     byte[] blob = new byte[dataSize];
                     Array.Copy(raw, off + (int)hdrSize, blob, 0, (int)dataSize);
                     return blob;

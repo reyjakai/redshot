@@ -1,15 +1,17 @@
 namespace redshot_core
 
 // ============================================================================
-// Pure-Blood TrueType Font Rasterizer & Glyph Atlas (powered by `text.font`)
-// Loads system UI fonts lazily (Segoe UI / Consolas on Windows, DejaVu /
-// Liberation on Linux) and rasterizes anti-aliased 4x supersampled alpha masks
-// into a per-glyph cache, with zero-I/O 5x7 bitmap fallback when unavailable.
+// Pure-Blood TrueType Font Rasterizer & Bounded Glyph Cache (`text.font`)
+// Resolves system fonts via %WINDIR%\Fonts on Windows and `fc-match` + distro
+// fallbacks on Linux. Renders anti-aliased 4x supersampled TrueType glyphs to
+// BOTH BGRA8 (Editor UI) and RGBA8 (Text Callouts & Step Badges on screenshots).
 // ============================================================================
 
 pub const FONT_UI: u32 = 0u32
 pub const FONT_BOLD: u32 = 1u32
 pub const FONT_MONO: u32 = 2u32
+
+priv const MAX_GLYPH_CACHE: u64 = 2048u64
 
 @derive(Copy)
 priv struct EdgeSeg {
@@ -133,6 +135,7 @@ pub fn UiFonts.empty() -> UiFonts {
 
 priv fn try_load_face(mut store: text.font.Store, paths: [str]) -> Option<text.font.FaceId> needs { std.sys.Fs } {
     for p in paths {
+        if p.is_empty() { continue }
         let bytes_opt: Option<Vec<u8>> = try {
             .Some(std.sys.Fs.read(p)?)
         } catch {
@@ -152,43 +155,71 @@ priv fn try_load_face(mut store: text.font.Store, paths: [str]) -> Option<text.f
     .None
 }
 
-pub fn UiFonts.load_system() -> UiFonts needs { std.sys.Fs } {
+priv fn query_fc_match(pattern: str) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("fc-match")
+    cmd.args.push("-f")
+    cmd.args.push("%{file}\n")
+    cmd.args.push(pattern.clone())
+    try {
+        let out: std.sys.BytesOutput = std.sys.run_bytes(cmd, 8192u64)?
+        if out.status is .Code { code: 0u8 } {
+            let s: str = std.text.from_utf8_lossy(out.stdout.view_of()).trim()
+            if !s.is_empty() { return .Some(s) }
+        }
+        .None
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn UiFonts.load_system() -> UiFonts needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let f: UiFonts = UiFonts.empty()
     if std.os.target() is .Windows {
+        let windir: str = std.sys.Env.var_non_empty("WINDIR") ?? "C:\\Windows"
+        let fonts_dir: str = join_path(windir, "Fonts")
         let ui_paths: Vec<str> = [
-            "C:\\Windows\\Fonts\\segoeui.ttf",
-            "C:\\Windows\\Fonts\\arial.ttf",
+            join_path(fonts_dir, "segoeui.ttf"),
+            join_path(fonts_dir, "arial.ttf"),
+            join_path(fonts_dir, "tahoma.ttf"),
         ]
         let bold_paths: Vec<str> = [
-            "C:\\Windows\\Fonts\\seguisb.ttf",
-            "C:\\Windows\\Fonts\\segoeuib.ttf",
-            "C:\\Windows\\Fonts\\arialbd.ttf",
+            join_path(fonts_dir, "seguisb.ttf"),
+            join_path(fonts_dir, "segoeuib.ttf"),
+            join_path(fonts_dir, "arialbd.ttf"),
         ]
         let mono_paths: Vec<str> = [
-            "C:\\Windows\\Fonts\\consola.ttf",
-            "C:\\Windows\\Fonts\\cour.ttf",
+            join_path(fonts_dir, "consola.ttf"),
+            join_path(fonts_dir, "lucon.ttf"),
+            join_path(fonts_dir, "cour.ttf"),
         ]
         f.face_ui = try_load_face(mut f.store, ui_paths.view_of())
         f.face_bold = try_load_face(mut f.store, bold_paths.view_of())
         f.face_mono = try_load_face(mut f.store, mono_paths.view_of())
     } else {
-        let ui_paths: Vec<str> = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        ]
-        let bold_paths: Vec<str> = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-        ]
-        let mono_paths: Vec<str> = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        ]
+        let ui_paths: Vec<str> = []
+        if query_fc_match("sans-serif") is .Some(p) { ui_paths.push(p) }
+        ui_paths.push("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+        ui_paths.push("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf")
+        ui_paths.push("/usr/share/fonts/TTF/DejaVuSans.ttf")
+        ui_paths.push("/usr/share/fonts/noto/NotoSans-Regular.ttf")
+        ui_paths.push("/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf")
+        ui_paths.push("/usr/share/fonts/gnu-free/FreeSans.ttf")
+
+        let bold_paths: Vec<str> = []
+        if query_fc_match("sans-serif:bold") is .Some(p) { bold_paths.push(p) }
+        bold_paths.push("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+        bold_paths.push("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf")
+        bold_paths.push("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf")
+        bold_paths.push("/usr/share/fonts/noto/NotoSans-Bold.ttf")
+        bold_paths.push("/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf")
+
+        let mono_paths: Vec<str> = []
+        if query_fc_match("monospace") is .Some(p) { mono_paths.push(p) }
+        mono_paths.push("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+        mono_paths.push("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf")
+        mono_paths.push("/usr/share/fonts/TTF/DejaVuSansMono.ttf")
+        mono_paths.push("/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf")
+
         f.face_ui = try_load_face(mut f.store, ui_paths.view_of())
         f.face_bold = try_load_face(mut f.store, bold_paths.view_of())
         f.face_mono = try_load_face(mut f.store, mono_paths.view_of())
@@ -231,8 +262,8 @@ priv fn rasterize_edges(edges: [EdgeSeg], advance: i32) -> GlyphMask {
     let y0: i32 = std.f32.floor(min_yf).to_i32() - 1
     let x1: i32 = std.f32.ceil(max_xf).to_i32() + 1
     let y1: i32 = std.f32.ceil(max_yf).to_i32() + 1
-    let w: i32 = std.num.clamp<i32>(x1 - x0, 0, 96)
-    let h: i32 = std.num.clamp<i32>(y1 - y0, 0, 96)
+    let w: i32 = std.num.clamp<i32>(x1 - x0, 0, 128)
+    let h: i32 = std.num.clamp<i32>(y1 - y0, 0, 128)
     if w <= 0 || h <= 0 {
         return GlyphMask { w: 0, h: 0, off_x: 0, off_y: 0, advance: advance, alpha: [] }
     }
@@ -249,7 +280,6 @@ priv fn rasterize_edges(edges: [EdgeSeg], advance: i32) -> GlyphMask {
             row_buf[i.to_u64()] = 0.0f32
             i += 1
         }
-        // 4 vertical subpixel scanlines per pixel row for smooth anti-aliasing
         let sub: i32 = 0
         while sub < 4 {
             let sy: f32 = (y0 + py).to_f32() + (sub.to_f32() + 0.5f32) * 0.25f32
@@ -266,7 +296,6 @@ priv fn rasterize_edges(edges: [EdgeSeg], advance: i32) -> GlyphMask {
                     dirs.push(dir)
                 }
             }
-            // Insertion sort crossings by x (typically 2-8 crossings per glyph scanline)
             let n: u64 = xs.len()
             let a: u64 = 1u64
             while a < n {
@@ -282,7 +311,6 @@ priv fn rasterize_edges(edges: [EdgeSeg], advance: i32) -> GlyphMask {
                 dirs[b] = kd
                 a += 1u64
             }
-            // Accumulate horizontal span coverage using non-zero winding rule
             let wind: i32 = 0
             let ci: u64 = 0u64
             while ci + 1u64 < n {
@@ -326,6 +354,9 @@ priv fn UiFonts.ensure_glyph(mut f: UiFonts, style: u32, px: u32, codepoint: u32
     if f.cache.contains(key) {
         return .Some(key)
     }
+    if f.cache.len() >= MAX_GLYPH_CACHE {
+        f.cache.clear()
+    }
     let .Some(face) = f.store.face(fid) else {
         return .None
     }
@@ -360,6 +391,17 @@ pub fn UiFonts.has_ttf(f: UiFonts, style: u32) -> bool {
     f.face_id_for(style) is .Some(_)
 }
 
+/// Measures the actual cap-height of `'H'` from glyph bounds so vertical centering is accurate.
+priv fn UiFonts.cap_height_px(mut f: UiFonts, style: u32, px: u32) -> i32 {
+    if f.ensure_glyph(style, px, 72u32) is .Some(key) {
+        if f.cache.get_view(key) is .Some(gm) && gm.off_y < 0 {
+            let ch: i32 = -gm.off_y
+            return std.num.clamp<i32>(ch, (px.to_i32() * 50) / 100, px.to_i32())
+        }
+    }
+    (px.to_i32() * 72) / 100
+}
+
 pub fn UiFonts.measure_width(mut f: UiFonts, style: u32, px: u32, text: str) -> i32 {
     if !f.has_ttf(style) {
         let sc: i32 = if px >= 17u32 { 2 } else { 1 }
@@ -368,7 +410,7 @@ pub fn UiFonts.measure_width(mut f: UiFonts, style: u32, px: u32, text: str) -> 
     }
     let total: i32 = 0
     for ch in text.chars() {
-        let cp: u32 = ch
+        let cp: u32 = if ch == 10u32 || ch == 13u32 { 32u32 } else if ch < 32u32 { continue } else { ch }
         if f.ensure_glyph(style, px, cp) is .Some(key) {
             if f.cache.get_view(key) is .Some(g) {
                 total += g.advance
@@ -378,28 +420,44 @@ pub fn UiFonts.measure_width(mut f: UiFonts, style: u32, px: u32, text: str) -> 
     total
 }
 
-priv fn blend_bgra_alpha(mut fb: [u8], fb_w: i32, fb_h: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+/// Measures multiline text (split on '\n') returning (max_width, total_height, line_height).
+pub fn UiFonts.measure_multiline(mut f: UiFonts, style: u32, px: u32, text: str) -> (i32, i32, i32) {
+    let lh: i32 = std.num.max<i32>(px.to_i32() + 5, (px.to_i32() * 130) / 100)
+    let max_w: i32 = 0
+    let count: i32 = 0
+    for line in text.lines() {
+        let lw: i32 = f.measure_width(style, px, line)
+        if lw > max_w { max_w = lw }
+        count += 1
+    }
+    if count == 0 { count = 1 }
+    (max_w, count * lh, lh)
+}
+
+priv fn blend_pixel_alpha(mut fb: [u8], fb_w: i32, fb_h: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8, is_bgra: bool) {
     if x < 0 || y < 0 || x >= fb_w || y >= fb_h || a == 0u8 {
         return
     }
     let idx: u64 = (y.to_u64() * fb_w.to_u64() + x.to_u64()) * 4u64
+    let c0: u8 = if is_bgra { b } else { r }
+    let c1: u8 = g
+    let c2: u8 = if is_bgra { r } else { b }
     if a == 255u8 {
-        fb[idx] = b
-        fb[idx + 1u64] = g
-        fb[idx + 2u64] = r
+        fb[idx] = c0
+        fb[idx + 1u64] = c1
+        fb[idx + 2u64] = c2
         fb[idx + 3u64] = 255u8
         return
     }
     let au: u32 = a.to_u32()
     let inv: u32 = 255u32 - au
-    fb[idx] = ((b.to_u32() * au + fb[idx].to_u32() * inv + 127u32) / 255u32).to_u8()
-    fb[idx + 1u64] = ((g.to_u32() * au + fb[idx + 1u64].to_u32() * inv + 127u32) / 255u32).to_u8()
-    fb[idx + 2u64] = ((r.to_u32() * au + fb[idx + 2u64].to_u32() * inv + 127u32) / 255u32).to_u8()
+    fb[idx] = ((c0.to_u32() * au + fb[idx].to_u32() * inv + 127u32) / 255u32).to_u8()
+    fb[idx + 1u64] = ((c1.to_u32() * au + fb[idx + 1u64].to_u32() * inv + 127u32) / 255u32).to_u8()
+    fb[idx + 2u64] = ((c2.to_u32() * au + fb[idx + 2u64].to_u32() * inv + 127u32) / 255u32).to_u8()
     fb[idx + 3u64] = 255u8
 }
 
-/// Draws text aligned inside `[rx..rx+rw, ry..ry+rh]` (`align`: 0=left, 1=center, 2=right) onto a BGRA8 framebuffer.
-pub fn UiFonts.draw_text_bgra(
+priv fn UiFonts.draw_text_impl(
     mut f: UiFonts,
     mut fb: [u8],
     fb_w: i32,
@@ -415,6 +473,7 @@ pub fn UiFonts.draw_text_bgra(
     r: u8,
     g: u8,
     b: u8,
+    is_bgra: bool,
 ) {
     if text.is_empty() || rw <= 0 || rh <= 0 {
         return
@@ -432,17 +491,16 @@ pub fn UiFonts.draw_text_bgra(
         let sc: i32 = if px >= 17u32 { 2 } else { 1 }
         let th: i32 = 7 * sc
         let top_y: i32 = ry + (rh - th) / 2
-        draw_fallback_bitmap_bgra(mut fb, fb_w, fb_h, text, start_x, top_y, sc, rx, rx + rw, r, g, b)
+        draw_fallback_bitmap(mut fb, fb_w, fb_h, text, start_x, top_y, sc, rx, rx + rw, r, g, b, is_bgra)
         return
     }
 
-    // Approximate baseline centered vertically in box (~0.72 * px cap-height)
-    let cap_h: i32 = (px.to_i32() * 72) / 100
+    let cap_h: i32 = f.cap_height_px(style, px)
     let base_y: i32 = ry + (rh + cap_h) / 2
     let pen_x: i32 = start_x
     let clip_r: i32 = rx + rw
     for ch in text.chars() {
-        let cp: u32 = ch
+        let cp: u32 = if ch == 10u32 || ch == 13u32 { 32u32 } else if ch < 32u32 { continue } else { ch }
         if f.ensure_glyph(style, px, cp) is .Some(key) {
             if f.cache.get_view(key) is .Some(gm) {
                 let gx: i32 = pen_x + gm.off_x
@@ -458,7 +516,7 @@ pub fn UiFonts.draw_text_bgra(
                             if dx >= rx && dx < clip_r && dx >= 0 && dx < fb_w {
                                 let a: u8 = gm.alpha[row_off + col.to_u64()]
                                 if a > 0u8 {
-                                    blend_bgra_alpha(mut fb, fb_w, fb_h, dx, dy, r, g, b, a)
+                                    blend_pixel_alpha(mut fb, fb_w, fb_h, dx, dy, r, g, b, a, is_bgra)
                                 }
                             }
                             col += 1
@@ -472,7 +530,49 @@ pub fn UiFonts.draw_text_bgra(
     }
 }
 
-priv fn draw_fallback_bitmap_bgra(
+/// Draws text aligned inside `[rx..rx+rw, ry..ry+rh]` (`align`: 0=left, 1=center, 2=right) onto BGRA8.
+pub fn UiFonts.draw_text_bgra(
+    mut f: UiFonts,
+    mut fb: [u8],
+    fb_w: i32,
+    fb_h: i32,
+    style: u32,
+    px: u32,
+    text: str,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    align: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    f.draw_text_impl(mut fb, fb_w, fb_h, style, px, text, rx, ry, rw, rh, align, r, g, b, true)
+}
+
+/// Draws text aligned inside `[rx..rx+rw, ry..ry+rh]` onto RGBA8 (for screenshot annotations!).
+pub fn UiFonts.draw_text_rgba(
+    mut f: UiFonts,
+    mut fb: [u8],
+    fb_w: i32,
+    fb_h: i32,
+    style: u32,
+    px: u32,
+    text: str,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    align: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    f.draw_text_impl(mut fb, fb_w, fb_h, style, px, text, rx, ry, rw, rh, align, r, g, b, false)
+}
+
+priv fn draw_fallback_bitmap(
     mut fb: [u8],
     fb_w: i32,
     fb_h: i32,
@@ -485,6 +585,7 @@ priv fn draw_fallback_bitmap_bgra(
     r: u8,
     g: u8,
     b: u8,
+    is_bgra: bool,
 ) {
     let bytes: Vec<u8> = std.bytes.of_str(text)
     let cx: i32 = x
@@ -506,7 +607,7 @@ priv fn draw_fallback_bitmap_bgra(
                                 let px: i32 = cx + bit * sc + sx
                                 let py: i32 = y + row * sc + sy
                                 if px >= clip_l && px < clip_r {
-                                    blend_bgra_alpha(mut fb, fb_w, fb_h, px, py, r, g, b, 255u8)
+                                    blend_pixel_alpha(mut fb, fb_w, fb_h, px, py, r, g, b, 255u8, is_bgra)
                                 }
                                 sx += 1
                             }
@@ -603,6 +704,8 @@ priv fn fallback_glyph_row(ch: u8, row: i32) -> u8 {
         if row == 3 { 14u8 } else { 0u8 }
     } else if c == 46u8 {
         if row == 6 { 4u8 } else { 0u8 }
+    } else if c == 44u8 {
+        if row == 5 { 4u8 } else if row == 6 { 8u8 } else { 0u8 }
     } else if c == 58u8 {
         if row == 2 || row == 5 { 4u8 } else { 0u8 }
     } else if c == 47u8 {
@@ -611,12 +714,16 @@ priv fn fallback_glyph_row(ch: u8, row: i32) -> u8 {
         if row == 0 { 17u8 } else if row == 1 { 18u8 } else if row == 2 { 4u8 } else if row == 4 { 8u8 } else if row == 5 { 17u8 } else { 0u8 }
     } else if c == 33u8 {
         if row == 5 { 0u8 } else { 4u8 }
+    } else if c == 63u8 {
+        if row == 0 { 14u8 } else if row == 1 { 17u8 } else if row == 2 { 2u8 } else if row == 3 || row == 4 { 4u8 } else if row == 6 { 4u8 } else { 0u8 }
     } else if c == 124u8 {
         4u8
     } else if c == 40u8 {
         if row == 0 || row == 6 { 2u8 } else if row == 1 || row == 5 { 4u8 } else { 8u8 }
     } else if c == 41u8 {
         if row == 0 || row == 6 { 8u8 } else if row == 1 || row == 5 { 4u8 } else { 2u8 }
+    } else if c == 95u8 {
+        if row == 6 { 31u8 } else { 0u8 }
     } else {
         0u8
     }

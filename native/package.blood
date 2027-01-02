@@ -1,6 +1,6 @@
 Package {
     name: "redshot_native"
-    version: "0.4.3"
+    version: "0.5.0"
     deps: [
         Dep { name: "redshot_core" }
     ]
@@ -12,7 +12,7 @@ Package {
                 "c/rs_os.c",
                 "c/rs_ocr.c",
                 "c/rs_pin.c",
-                "c/rs_vulkan.c",
+                "c/rs_video.c",
                 "c/rs_window.c"
             ]
             include_dirs: ["c"]
@@ -23,8 +23,6 @@ Package {
                 "-DUNICODE",
                 "-D_UNICODE",
                 "-DCOBJMACROS",
-                "-DVK_USE_PLATFORM_WIN32_KHR",
-                "-DVK_NO_PROTOTYPES",
                 "-D_CRT_SECURE_NO_WARNINGS",
                 "-Wno-unused-parameter",
                 "-Wno-sign-compare",
@@ -46,7 +44,6 @@ Package {
         }
         linux: Link {
             c_sources: [
-                "c/rs_vulkan.c",
                 "c/linux/rs_linux_capture.c",
                 "c/linux/rs_linux_window.c",
                 "c/linux/rs_linux_os.c"
@@ -55,7 +52,6 @@ Package {
             c_flags: [
                 "-O3",
                 "-D_GNU_SOURCE",
-                "-DVK_NO_PROTOTYPES",
                 "-Wno-unused-parameter",
                 "-Wno-sign-compare",
                 "-Wno-implicit-fallthrough",

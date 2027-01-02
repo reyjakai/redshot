@@ -1,11 +1,19 @@
 namespace redshot_core
 
 // ============================================================================
-// Redshot Core Domain Model, Editor Document, Undo/Redo & Config
+// Redshot Core Domain Model, Selectable Vector Annotations, Undo/Redo & Config
 // ============================================================================
 
-pub const APP_VERSION: str = "0.4.3"
+pub const APP_VERSION: str = "0.5.0"
 pub const APP_NAME: str = "Redshot"
+
+// Selection hit-test handle codes
+pub const HIT_NONE: i32 = 0
+pub const HIT_BODY: i32 = 1
+pub const HIT_START: i32 = 2   // Arrow/Line start OR Rect top-left
+pub const HIT_END: i32 = 3     // Arrow/Line end   OR Rect bottom-right
+pub const HIT_TR: i32 = 4      // Rect top-right
+pub const HIT_BL: i32 = 5      // Rect bottom-left
 
 @derive(Copy, Eq, std.Json)
 pub enum CaptureMode {
@@ -38,6 +46,7 @@ pub enum Tool {
     Pixelate
     Text
     Crop
+    Select
 }
 
 @derive(Copy, Eq, std.Json)
@@ -115,6 +124,42 @@ pub fn RectI.is_empty(r: RectI) -> bool {
     r.w <= 0 || r.h <= 0
 }
 
+/// Shift-constrain drag end coordinates:
+/// - Arrow / Line: snap to nearest 45-degree angle
+/// - Rectangle / FilledRect / Ellipse / Highlight / Blur / Pixelate / Crop: constrain to 1:1 square
+pub fn constrain_drag_end(tool: Tool, x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32) {
+    let dx: i32 = x1 - x0
+    let dy: i32 = y1 - y0
+    if tool == .Arrow || tool == .Line {
+        let adx: i32 = if dx < 0 { -dx } else { dx }
+        let ady: i32 = if dy < 0 { -dy } else { dy }
+        if adx == 0 && ady == 0 {
+            return (x1, y1)
+        }
+        // tan(22.5 deg) ~= 0.4142 => compare 1000*min vs 414*max
+        if ady * 1000 < adx * 414 {
+            return (x1, y0)
+        }
+        if adx * 1000 < ady * 414 {
+            return (x0, y1)
+        }
+        let side: i32 = if adx > ady { adx } else { ady }
+        let sx: i32 = if dx >= 0 { side } else { -side }
+        let sy: i32 = if dy >= 0 { side } else { -side }
+        return (x0 + sx, y0 + sy)
+    }
+    if tool == .Rectangle || tool == .FilledRect || tool == .Ellipse ||
+       tool == .Highlight || tool == .Blur || tool == .Pixelate || tool == .Crop {
+        let adx: i32 = if dx < 0 { -dx } else { dx }
+        let ady: i32 = if dy < 0 { -dy } else { dy }
+        let side: i32 = if adx > ady { adx } else { ady }
+        let sx: i32 = if dx >= 0 { side } else { -side }
+        let sy: i32 = if dy >= 0 { side } else { -side }
+        return (x0 + sx, y0 + sy)
+    }
+    (x1, y1)
+}
+
 pub struct Annotation {
     pub tool: Tool
     pub x0: i32
@@ -169,6 +214,147 @@ pub fn Annotation.translate(a: Annotation, dx: i32, dy: i32) -> Annotation {
     }
 }
 
+/// Computes the approximate image-space bounding box of an annotation (for selection & handles).
+pub fn Annotation.bounds(a: Annotation) -> RectI {
+    if a.tool == .StepBadge {
+        let rad: i32 = std.num.max<i32>(15, a.stroke_width.to_i32() * 3 + 9) + 2
+        return RectI { x: a.x0 - rad, y: a.y0 - rad, w: rad * 2, h: rad * 2 }
+    }
+    if a.tool == .Text {
+        let px_h: i32 = std.num.clamp<i32>(a.stroke_width.to_i32() * 3 + 12, 16, 42)
+        let max_cols: i32 = 1
+        let n_lines: i32 = 0
+        for line in a.text.lines() {
+            let l: i32 = line.len().to_i32()
+            if l > max_cols { max_cols = l }
+            n_lines += 1
+        }
+        if n_lines < 1 { n_lines = 1 }
+        let est_w: i32 = std.num.max<i32>(40, (max_cols * px_h * 6) / 10)
+        let est_h: i32 = n_lines * (px_h + 6)
+        return RectI { x: a.x0 - 10, y: a.y0 - 8, w: est_w + 20, h: est_h + 14 }
+    }
+    if a.tool == .Freehand && !a.points.is_empty() {
+        let min_x: i32 = a.points[0u64].x
+        let max_x: i32 = min_x
+        let min_y: i32 = a.points[0u64].y
+        let max_y: i32 = min_y
+        for p in a.points {
+            if p.x < min_x { min_x = p.x }
+            if p.x > max_x { max_x = p.x }
+            if p.y < min_y { min_y = p.y }
+            if p.y > max_y { max_y = p.y }
+        }
+        let pad: i32 = std.num.max<i32>(4, a.stroke_width.to_i32())
+        return RectI { x: min_x - pad, y: min_y - pad, w: (max_x - min_x) + pad * 2, h: (max_y - min_y) + pad * 2 }
+    }
+    RectI.from_points(a.x0, a.y0, a.x1, a.y1)
+}
+
+priv fn near_pt(px: i32, py: i32, tx: i32, ty: i32, tol: i32) -> bool {
+    let dx: i32 = px - tx
+    let dy: i32 = py - ty
+    dx * dx + dy * dy <= tol * tol
+}
+
+priv fn seg_dist_sq(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx: f32 = bx - ax
+    let aby: f32 = by - ay
+    let apx: f32 = px - ax
+    let apy: f32 = py - ay
+    let l2: f32 = abx * abx + aby * aby
+    if l2 <= 0.001f32 {
+        return apx * apx + apy * apy
+    }
+    let t: f32 = std.num.clamp<f32>((apx * abx + apy * aby) / l2, 0.0f32, 1.0f32)
+    let cx: f32 = ax + abx * t
+    let cy: f32 = ay + aby * t
+    let dx: f32 = px - cx
+    let dy: f32 = py - cy
+    dx * dx + dy * dy
+}
+
+/// Hit-tests an annotation in image coordinates; returns HIT_NONE, HIT_BODY, or a resize handle code.
+pub fn Annotation.hit_test(a: Annotation, px: i32, py: i32, tol: i32) -> i32 {
+    let htol: i32 = std.num.max<i32>(6, tol)
+    if a.tool == .Arrow || a.tool == .Line {
+        if near_pt(px, py, a.x0, a.y0, htol) { return HIT_START }
+        if near_pt(px, py, a.x1, a.y1, htol) { return HIT_END }
+        let d2: f32 = seg_dist_sq(px.to_f32(), py.to_f32(), a.x0.to_f32(), a.y0.to_f32(), a.x1.to_f32(), a.y1.to_f32())
+        let lim: f32 = std.num.max<f32>(htol.to_f32(), a.stroke_width.to_f32() + 4.0f32)
+        return if d2 <= lim * lim { HIT_BODY } else { HIT_NONE }
+    }
+    if a.tool == .StepBadge {
+        let rad: i32 = std.num.max<i32>(15, a.stroke_width.to_i32() * 3 + 9) + 4
+        return if near_pt(px, py, a.x0, a.y0, rad) { HIT_BODY } else { HIT_NONE }
+    }
+    if a.tool == .Freehand {
+        let i: u64 = 1u64
+        let lim: f32 = std.num.max<f32>(htol.to_f32(), a.stroke_width.to_f32() + 4.0f32)
+        while i < a.points.len() {
+            let p0: Pt = a.points[i - 1u64]
+            let p1: Pt = a.points[i]
+            if seg_dist_sq(px.to_f32(), py.to_f32(), p0.x.to_f32(), p0.y.to_f32(), p1.x.to_f32(), p1.y.to_f32()) <= lim * lim {
+                return HIT_BODY
+            }
+            i += 1u64
+        }
+        return HIT_NONE
+    }
+    if a.tool == .Text {
+        let b: RectI = a.bounds()
+        if px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h {
+            return HIT_BODY
+        }
+        return HIT_NONE
+    }
+    // Box-shaped tools: Rectangle, FilledRect, Ellipse, Highlight, Blur, Pixelate
+    let b: RectI = RectI.from_points(a.x0, a.y0, a.x1, a.y1)
+    if near_pt(px, py, b.x, b.y, htol) { return HIT_START }
+    if near_pt(px, py, b.x + b.w, b.y + b.h, htol) { return HIT_END }
+    if near_pt(px, py, b.x + b.w, b.y, htol) { return HIT_TR }
+    if near_pt(px, py, b.x, b.y + b.h, htol) { return HIT_BL }
+    if px >= b.x - htol / 2 && px <= b.x + b.w + htol / 2 &&
+       py >= b.y - htol / 2 && py <= b.y + b.h + htol / 2 {
+        return HIT_BODY
+    }
+    HIT_NONE
+}
+
+/// Applies a handle resize drag (`HIT_START`, `HIT_END`, `HIT_TR`, `HIT_BL`) returning an updated copy.
+pub fn Annotation.apply_handle(a: Annotation, handle: i32, nx: i32, ny: i32) -> Annotation {
+    let out: Annotation = a.duplicate()
+    if a.tool == .Arrow || a.tool == .Line {
+        if handle == HIT_START {
+            out.x0 = nx
+            out.y0 = ny
+        } else if handle == HIT_END {
+            out.x1 = nx
+            out.y1 = ny
+        }
+        return out
+    }
+    let b: RectI = RectI.from_points(a.x0, a.y0, a.x1, a.y1)
+    let x0: i32 = b.x
+    let y0: i32 = b.y
+    let x1: i32 = b.x + b.w
+    let y1: i32 = b.y + b.h
+    if handle == HIT_START {
+        x0 = nx; y0 = ny
+    } else if handle == HIT_END {
+        x1 = nx; y1 = ny
+    } else if handle == HIT_TR {
+        x1 = nx; y0 = ny
+    } else if handle == HIT_BL {
+        x0 = nx; y1 = ny
+    }
+    out.x0 = x0
+    out.y0 = y0
+    out.x1 = x1
+    out.y1 = y1
+    out
+}
+
 pub struct DocSnapshot {
     pub w: u32
     pub h: u32
@@ -200,6 +386,7 @@ pub struct EditorDoc {
     pub base_h: u32
     pub base_rgba: Vec<u8>
     pub annotations: Vec<Annotation>
+    pub selected_idx: Option<u64>
     pub undo_stack: Vec<DocSnapshot>
     pub redo_stack: Vec<DocSnapshot>
     pub next_step_num: u32
@@ -213,6 +400,7 @@ pub fn EditorDoc.empty() -> EditorDoc {
         base_h: 0u32,
         base_rgba: [],
         annotations: [],
+        selected_idx: .None,
         undo_stack: [],
         redo_stack: [],
         next_step_num: 1u32,
@@ -227,12 +415,27 @@ pub fn EditorDoc.from_capture(w: u32, h: u32, move rgba: Vec<u8>, title: str) ->
         base_h: h,
         base_rgba: move rgba,
         annotations: [],
+        selected_idx: .None,
         undo_stack: [],
         redo_stack: [],
         next_step_num: 1u32,
         source_title: title.clone(),
         dirty: true,
     }
+}
+
+/// Releases all pixel & history buffers so idle tray memory genuinely stays minimal.
+pub fn EditorDoc.release_memory(mut doc: EditorDoc) {
+    doc.base_w = 0u32
+    doc.base_h = 0u32
+    doc.base_rgba = []
+    doc.annotations = []
+    doc.selected_idx = .None
+    doc.undo_stack = []
+    doc.redo_stack = []
+    doc.next_step_num = 1u32
+    doc.source_title = ""
+    doc.dirty = false
 }
 
 pub fn EditorDoc.has_image(doc: EditorDoc) -> bool {
@@ -257,18 +460,21 @@ priv fn EditorDoc.make_snapshot(doc: EditorDoc, save_pixels: bool) -> DocSnapsho
     }
 }
 
-priv fn EditorDoc.push_undo(mut doc: EditorDoc, save_pixels: bool) {
-    // Cap history at 24 snapshots to keep memory bounded even on 4K captures
-    if doc.undo_stack.len() >= 24u64 {
+priv fn push_bounded_snap(mut stack: Vec<DocSnapshot>, move snap: DocSnapshot) {
+    if stack.len() >= 24u64 {
         let _: bool = try {
-            let _ = doc.undo_stack.remove(0u64)?
+            let _ = stack.remove(0u64)?
             true
         } catch {
             std.NotFound { .. } => false,
         }
     }
+    stack.push(move snap)
+}
+
+pub fn EditorDoc.push_undo(mut doc: EditorDoc, save_pixels: bool) {
     let snap: DocSnapshot = doc.make_snapshot(save_pixels)
-    doc.undo_stack.push(move snap)
+    push_bounded_snap(mut doc.undo_stack, move snap)
     doc.redo_stack.clear()
 }
 
@@ -276,10 +482,112 @@ pub fn EditorDoc.add_annotation(mut doc: EditorDoc, move ann: Annotation) {
     doc.push_undo(false)
     let is_step: bool = ann.tool == .StepBadge
     doc.annotations.push(move ann)
+    doc.selected_idx = .Some(doc.annotations.len() - 1u64)
     if is_step {
         doc.next_step_num += 1u32
     }
     doc.dirty = true
+}
+
+pub fn EditorDoc.hit_test_annotation(doc: EditorDoc, px: i32, py: i32, tol: i32) -> Option<(u64, i32)> {
+    // Check currently selected annotation's handles first so overlapping handles stay grab-able
+    if doc.selected_idx is .Some(si) && si < doc.annotations.len() {
+        let h: i32 = doc.annotations[si].hit_test(px, py, tol)
+        if h >= HIT_START {
+            return .Some((si, h))
+        }
+    }
+    let i: u64 = doc.annotations.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h: i32 = doc.annotations[i].hit_test(px, py, tol)
+        if h != HIT_NONE {
+            return .Some((i, h))
+        }
+    }
+    .None
+}
+
+pub fn EditorDoc.move_annotation(mut doc: EditorDoc, idx: u64, dx: i32, dy: i32) -> bool {
+    if idx >= doc.annotations.len() || (dx == 0 && dy == 0) {
+        return false
+    }
+    doc.push_undo(false)
+    let moved: Annotation = doc.annotations[idx].translate(dx, dy)
+    doc.annotations[idx] = move moved
+    doc.selected_idx = .Some(idx)
+    doc.dirty = true
+    true
+}
+
+pub fn EditorDoc.resize_annotation(mut doc: EditorDoc, idx: u64, handle: i32, nx: i32, ny: i32) -> bool {
+    if idx >= doc.annotations.len() || handle < HIT_START {
+        return false
+    }
+    doc.push_undo(false)
+    let resized: Annotation = doc.annotations[idx].apply_handle(handle, nx, ny)
+    doc.annotations[idx] = move resized
+    doc.selected_idx = .Some(idx)
+    doc.dirty = true
+    true
+}
+
+pub fn EditorDoc.delete_annotation(mut doc: EditorDoc, idx: u64) -> bool {
+    if idx >= doc.annotations.len() {
+        return false
+    }
+    doc.push_undo(false)
+    let ok: bool = try {
+        let _ = doc.annotations.remove(idx)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+    if ok {
+        doc.selected_idx = .None
+        doc.dirty = true
+    }
+    ok
+}
+
+pub fn EditorDoc.set_annotation_color(mut doc: EditorDoc, idx: u64, c: Rgba) -> bool {
+    if idx >= doc.annotations.len() {
+        return false
+    }
+    doc.push_undo(false)
+    doc.annotations[idx].color = c
+    doc.dirty = true
+    true
+}
+
+pub fn EditorDoc.set_annotation_stroke(mut doc: EditorDoc, idx: u64, sw: u32) -> bool {
+    if idx >= doc.annotations.len() {
+        return false
+    }
+    doc.push_undo(false)
+    doc.annotations[idx].stroke_width = sw
+    doc.dirty = true
+    true
+}
+
+pub fn EditorDoc.set_annotation_intensity(mut doc: EditorDoc, idx: u64, val: u32) -> bool {
+    if idx >= doc.annotations.len() {
+        return false
+    }
+    doc.push_undo(false)
+    doc.annotations[idx].intensity = val
+    doc.dirty = true
+    true
+}
+
+pub fn EditorDoc.set_annotation_text(mut doc: EditorDoc, idx: u64, txt: str) -> bool {
+    if idx >= doc.annotations.len() || doc.annotations[idx].tool != .Text {
+        return false
+    }
+    doc.push_undo(false)
+    doc.annotations[idx].text = txt.clone()
+    doc.dirty = true
+    true
 }
 
 pub fn EditorDoc.clear_annotations(mut doc: EditorDoc) -> bool {
@@ -288,6 +596,7 @@ pub fn EditorDoc.clear_annotations(mut doc: EditorDoc) -> bool {
     }
     doc.push_undo(false)
     doc.annotations.clear()
+    doc.selected_idx = .None
     doc.next_step_num = 1u32
     doc.dirty = true
     true
@@ -332,25 +641,32 @@ pub fn EditorDoc.apply_crop(mut doc: EditorDoc, raw_rect: RectI) -> bool {
     doc.base_h = nh
     doc.base_rgba = move new_rgba
     doc.annotations = move shifted
+    doc.selected_idx = .None
     doc.dirty = true
     true
 }
 
 /// Wraps the current composited image in a sleek obsidian-crimson rounded frame with drop shadow.
-pub fn EditorDoc.apply_beautify(mut doc: EditorDoc) -> bool {
+pub fn EditorDoc.apply_beautify_with_fonts(mut doc: EditorDoc, mut fonts: UiFonts) -> bool {
     if !doc.has_image() {
         return false
     }
     doc.push_undo(true)
-    let flattened: Vec<u8> = composite_document(doc)
+    let flattened: Vec<u8> = composite_document_with_fonts(doc, mut fonts)
     let pad: u32 = 48u32
     let (bw, bh, framed): (u32, u32, Vec<u8>) = render_beautify_frame(doc.base_w, doc.base_h, flattened.view_of(), pad, 14u32)
     doc.base_w = bw
     doc.base_h = bh
     doc.base_rgba = move framed
     doc.annotations.clear()
+    doc.selected_idx = .None
     doc.dirty = true
     true
+}
+
+pub fn EditorDoc.apply_beautify(mut doc: EditorDoc) -> bool {
+    let empty_fonts: UiFonts = UiFonts.empty()
+    doc.apply_beautify_with_fonts(mut empty_fonts)
 }
 
 pub fn EditorDoc.undo(mut doc: EditorDoc) -> bool {
@@ -364,13 +680,14 @@ pub fn EditorDoc.undo(mut doc: EditorDoc) -> bool {
     }
     let has_px: bool = prev.rgba is .Some(_)
     let cur: DocSnapshot = doc.make_snapshot(has_px)
-    doc.redo_stack.push(move cur)
+    push_bounded_snap(mut doc.redo_stack, move cur)
     if prev.rgba is .Some(px) {
         doc.base_w = prev.w
         doc.base_h = prev.h
         doc.base_rgba = move px
     }
     doc.annotations = move prev.annotations
+    doc.selected_idx = .None
     doc.next_step_num = prev.next_step_num
     doc.dirty = true
     true
@@ -387,20 +704,21 @@ pub fn EditorDoc.redo(mut doc: EditorDoc) -> bool {
     }
     let has_px: bool = next.rgba is .Some(_)
     let cur: DocSnapshot = doc.make_snapshot(has_px)
-    doc.undo_stack.push(move cur)
+    push_bounded_snap(mut doc.undo_stack, move cur)
     if next.rgba is .Some(px) {
         doc.base_w = next.w
         doc.base_h = next.h
         doc.base_rgba = move px
     }
     doc.annotations = move next.annotations
+    doc.selected_idx = .None
     doc.next_step_num = next.next_step_num
     doc.dirty = true
     true
 }
 
 // ============================================================================
-// Persistent Configuration & Filename Formatting
+// Persistent Configuration & Collision-Free Filename Formatting
 // ============================================================================
 
 @derive(std.Json)
@@ -413,7 +731,9 @@ pub struct AppConfig {
     pub play_sound: bool
     pub start_with_windows: bool
     pub auto_copy_clipboard: bool = true
-    pub minimize_to_tray: bool
+    pub minimize_to_tray: bool = true
+    pub capture_delay_ms: u32 = 0u32
+    pub video_fps: u32 = 30u32
     pub last_region_valid: bool
     pub last_rx: i32
     pub last_ry: i32
@@ -459,6 +779,8 @@ pub fn AppConfig.default_for(pictures_dir: str) -> AppConfig {
         start_with_windows: false,
         auto_copy_clipboard: true,
         minimize_to_tray: true,
+        capture_delay_ms: 0u32,
+        video_fps: 30u32,
         last_region_valid: false,
         last_rx: 0,
         last_ry: 0,
@@ -467,8 +789,8 @@ pub fn AppConfig.default_for(pictures_dir: str) -> AppConfig {
         window_has_placement: false,
         window_x: 0,
         window_y: 0,
-        window_w: 1180,
-        window_h: 760,
+        window_w: 1220,
+        window_h: 780,
         window_maximized: false,
     }
 }
@@ -484,6 +806,8 @@ pub fn AppConfig.duplicate(c: AppConfig) -> AppConfig {
         start_with_windows: c.start_with_windows,
         auto_copy_clipboard: c.auto_copy_clipboard,
         minimize_to_tray: c.minimize_to_tray,
+        capture_delay_ms: c.capture_delay_ms,
+        video_fps: c.video_fps,
         last_region_valid: c.last_region_valid,
         last_rx: c.last_rx,
         last_ry: c.last_ry,
@@ -563,7 +887,7 @@ pub fn format_timestamp_slug(local_unix_secs: u64) -> str {
     "${year}-${pad2(m)}-${pad2(d)}_${pad2(hh)}-${pad2(mm)}-${pad2(ss)}"
 }
 
-/// Sanitizes a window title for safe Windows filenames (max 36 chars).
+/// Sanitizes a window title for safe cross-platform filenames (max 36 chars).
 pub fn sanitize_title_slug(raw: str) -> str {
     let bytes: Vec<u8> = std.bytes.of_str(raw)
     let out: Vec<u8> = []
@@ -602,6 +926,8 @@ pub fn format_capture_filename_with_slug(ts_slug: str, title: str, ext: str) -> 
         "jpg"
     } else if ext == "bmp" {
         "bmp"
+    } else if ext == "mp4" {
+        "mp4"
     } else {
         "png"
     }
@@ -618,7 +944,7 @@ pub fn format_capture_filename(local_unix_secs: u64, title: str, ext: str) -> st
     format_capture_filename_with_slug(ts, title, ext)
 }
 
-/// Formats a capture filename using Blood 0.0.28's native `std.sys.Clock` + `std.time.local` (zero C!).
+/// Formats a capture filename using Blood's native `std.sys.Clock` + `std.time.local`.
 pub fn format_capture_filename_now(title: str, ext: str) -> str needs { std.sys.Clock } {
     let now: std.time.Timestamp = std.sys.Clock.wall()
     let dt: std.time.DateTime = try {
@@ -628,4 +954,103 @@ pub fn format_capture_filename_now(title: str, ext: str) -> str needs { std.sys.
     }
     let ts: str = std.time.format_civil(dt, "%Y-%m-%d_%H-%M-%S")
     format_capture_filename_with_slug(ts, title, ext)
+}
+
+/// Splits `stem.ext` and appends `_1`, `_2`, ... if the target path already exists on disk.
+pub fn dedupe_filename(base_name: str, suffix_idx: u32) -> str {
+    if suffix_idx == 0u32 {
+        return base_name.clone()
+    }
+    let bs: Vec<u8> = std.bytes.of_str(base_name)
+    let dot_pos: Option<u64> = .None
+    let i: u64 = bs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 46u8 {
+            dot_pos = .Some(i)
+            break
+        }
+    }
+    if dot_pos is .Some(dp) && dp > 0u64 {
+        let stem: str = std.text.from_utf8_lossy(bs[0u64..dp])
+        let ext: str = std.text.from_utf8_lossy(bs[dp..bs.len()])
+        "${stem}_${suffix_idx}${ext}"
+    } else {
+        "${base_name}_${suffix_idx}"
+    }
+}
+
+pub fn resolve_unique_save_path(dir: str, fname: str) -> (str, str) needs { std.sys.Fs } {
+    let idx: u32 = 0u32
+    while idx < 1000u32 {
+        let cand_name: str = dedupe_filename(fname, idx)
+        let full: str = if dir.is_empty() { cand_name.clone() } else { join_path(dir, cand_name) }
+        let exists: bool = try {
+            std.sys.Fs.exists(full)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            return (cand_name, full)
+        }
+        idx += 1u32
+    }
+    let full_fb: str = if dir.is_empty() { fname.clone() } else { join_path(dir, fname) }
+    (fname.clone(), full_fb)
+}
+
+/// Parses an `"x,y,w,h"` screen rectangle specification (supports negative multi-monitor x/y).
+pub fn parse_rect_spec(spec: str) -> Option<RectI> {
+    let parts: Vec<str> = spec.trim().split(",")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let x: i32 = try { std.num.parse_i64(parts[0u64].trim())?.to_i32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let y: i32 = try { std.num.parse_i64(parts[1u64].trim())?.to_i32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let w: i32 = try { std.num.parse_i64(parts[2u64].trim())?.to_i32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let h: i32 = try { std.num.parse_i64(parts[3u64].trim())?.to_i32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if w < 4 || h < 4 {
+        return .None
+    }
+    .Some(RectI { x: x, y: y, w: w, h: h })
+}
+
+/// Parses a duration in seconds (integer or decimal like `"2.5"`) into milliseconds clamped to `[200, 300000]`.
+pub fn parse_duration_ms(spec: str) -> Option<u32> {
+    let s: str = spec.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let parts: Vec<str> = s.split(".")
+    if parts.len() > 2u64 {
+        return .None
+    }
+    let whole_s: str = parts[0u64]
+    let whole: u64 = if whole_s.is_empty() {
+        0u64
+    } else {
+        try { std.num.parse_u64(whole_s)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    }
+    let frac_ms: u64 = 0u64
+    if parts.len() == 2u64 && !parts[1u64].is_empty() {
+        let fb: Vec<u8> = std.bytes.of_str(parts[1u64])
+        let scale: u64 = 100u64
+        let i: u64 = 0u64
+        while i < fb.len() {
+            let b: u8 = fb[i]
+            if b < 48u8 || b > 57u8 {
+                return .None
+            }
+            if scale >= 1u64 {
+                frac_ms += (b - 48u8).to_u64() * scale
+                scale /= 10u64
+            }
+            i += 1u64
+        }
+    }
+    let total: u64 = whole * 1000u64 + frac_ms
+    if total == 0u64 {
+        return .None
+    }
+    .Some(std.num.clamp<u64>(total, 200u64, 300_000u64).to_u32())
 }

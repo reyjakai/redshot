@@ -1,15 +1,17 @@
-// rs_capture.c — Sub-4ms Multi-Monitor DPI-Aware Instant Capture Engine (v0.3.0):
-//   - Shows WS_EX_LAYERED + WDA_EXCLUDEFROMCAPTURE crimson crosshair overlay in ~3 ms!
-//   - Background thread captures active monitor FIRST (~23 ms) then secondary monitors
-//     invisibly behind the overlay, using 64-bit SWAR pixel dimming (~1.8 ms).
-//   - Seamlessly switches to 100% frozen bitmap + 8x pixel magnifier loupe + #RRGGBB
-//     eyedropper (C) + hover window snap (Space/click) + 1px arrow nudge!
+// rs_capture.c — Synchronous Frozen-Screen Multi-Monitor DPI-Aware Capture Engine (Windows)
+// Captures BEFORE showing/focusing the overlay so menus, tooltips, and videos stay 100% frozen!
+// Uses DXGI Desktop Duplication with HDR FP16 -> SDR tone-mapping when an HDR output is active,
+// falling back seamlessly to GDI BitBlt (SRCCOPY | CAPTUREBLT) for SDR/RDP/VMs.
+// Zero background-thread races, zero stack-UAF, zero PostQuitMessage(0) pollution.
 
 #include "rs_native.h"
 
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <d3d11.h>
+#include <dxgi1_6.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,12 +23,6 @@
 #ifndef DWMWA_EXTENDED_FRAME_BOUNDS
 #define DWMWA_EXTENDED_FRAME_BOUNDS 9
 #endif
-
-#ifndef WDA_EXCLUDEFROMCAPTURE
-#define WDA_EXCLUDEFROMCAPTURE 0x00000011
-#endif
-
-#define WM_RS_CAP_READY (WM_APP + 301)
 
 typedef struct {
     uint32_t w;
@@ -40,6 +36,10 @@ static double perf_now_ms(void) {
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&c);
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+void rs_sleep_ms(uint32_t ms) {
+    if (ms > 0) Sleep(ms);
 }
 
 void rs_init_dpi_awareness(void) {
@@ -62,6 +62,26 @@ static void wide_to_utf8_fixed(const wchar_t *src, char *dst, size_t cap) {
     int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, (int)cap, NULL, NULL);
     if (n <= 0) dst[0] = '\0';
     dst[cap - 1] = '\0';
+}
+
+// Public internal constructor used by rs_os.c clipboard paste as well
+uint64_t rs_cap_create_from_rgba(uint32_t w, uint32_t h, uint8_t *owned_rgba, const char *title) {
+    if (w == 0 || h == 0 || owned_rgba == NULL) {
+        free(owned_rgba);
+        return 0;
+    }
+    RsCaptureBuf *cap = (RsCaptureBuf *)calloc(1, sizeof(RsCaptureBuf));
+    if (cap == NULL) {
+        free(owned_rgba);
+        return 0;
+    }
+    cap->w = w;
+    cap->h = h;
+    cap->rgba = owned_rgba;
+    if (title != NULL) {
+        strncpy(cap->title, title, sizeof(cap->title) - 1);
+    }
+    return (uint64_t)(uintptr_t)cap;
 }
 
 // 64-bit SWAR 50% dim pass (2 pixels per 64-bit op -> ~1.8 ms for 2560x1440!)
@@ -119,6 +139,222 @@ static void draw_cursor_into_dc(HDC mem, int vx, int vy) {
     }
 }
 
+// ============================================================================
+// Optional Dynamic DXGI HDR Tone-Mapping Pass (scRGB FP16 -> sRGB BGRA8)
+// Runs ONLY on outputs where Windows Advanced Color / HDR is enabled, patching
+// those monitor rects in-place so HDR desktops never blow out to washed-out white!
+// ============================================================================
+
+static float fp16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t f;
+    if (exp == 0) {
+        if (mant == 0) {
+            f = sign;
+        } else {
+            exp = 127 - 14;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x03FFu;
+            f = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        f = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &f, 4);
+    return out;
+}
+
+static uint8_t linear_hdr_to_srgb_u8(float c, float sdr_white_scale) {
+    if (!(c > 0.0f)) return 0;
+    // Normalize relative to SDR white level and apply soft Reinhard shoulder above 1.0
+    float v = c / sdr_white_scale;
+    if (v > 0.85f) {
+        float excess = v - 0.85f;
+        v = 0.85f + (0.15f * excess) / (0.15f + excess);
+    }
+    if (v < 0.0f) v = 0.0f;
+    if (v > 1.0f) v = 1.0f;
+    float s = (v <= 0.0031308f) ? (12.92f * v) : (1.055f * powf(v, 1.0f / 2.4f) - 0.055f);
+    int iv = (int)(s * 255.0f + 0.5f);
+    if (iv < 0) iv = 0;
+    if (iv > 255) iv = 255;
+    return (uint8_t)iv;
+}
+
+static void patch_hdr_outputs_dxgi(uint8_t *dst_bgra, int vx, int vy, int vw, int vh) {
+    static const IID kIID_IDXGIFactory2 =
+        {0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
+    static const IID kIID_IDXGIOutput6 =
+        {0x068346e8, 0xaaec, 0x4b84, {0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1}};
+    static const IID kIID_ID3D11Texture2D =
+        {0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
+
+    HMODULE h_dxgi = LoadLibraryW(L"dxgi.dll");
+    if (!h_dxgi) return;
+    HMODULE h_d3d = NULL;
+
+    typedef HRESULT (WINAPI *CreateDXGIFactory1Fn)(REFIID, void **);
+    typedef HRESULT (WINAPI *D3D11CreateDeviceFn)(
+        IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
+        const D3D_FEATURE_LEVEL *, UINT, UINT,
+        ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+
+    CreateDXGIFactory1Fn fn_fac = (CreateDXGIFactory1Fn)GetProcAddress(h_dxgi, "CreateDXGIFactory1");
+    D3D11CreateDeviceFn  fn_dev = NULL;
+    if (!fn_fac) {
+        FreeLibrary(h_dxgi);
+        return;
+    }
+
+    IDXGIFactory2 *fac = NULL;
+    if (FAILED(fn_fac(&kIID_IDXGIFactory2, (void **)&fac)) || !fac) {
+        FreeLibrary(h_dxgi);
+        return;
+    }
+
+    for (UINT ai = 0; ; ai++) {
+        IDXGIAdapter1 *ad = NULL;
+        if (fac->lpVtbl->EnumAdapters1(fac, ai, &ad) != S_OK || !ad) break;
+
+        // First scan outputs to see if any output on this adapter is actually HDR
+        int any_hdr = 0;
+        for (UINT oi = 0; ; oi++) {
+            IDXGIOutput *out = NULL;
+            if (ad->lpVtbl->EnumOutputs(ad, oi, &out) != S_OK || !out) break;
+            IDXGIOutput6 *out6 = NULL;
+            if (SUCCEEDED(out->lpVtbl->QueryInterface(out, &kIID_IDXGIOutput6, (void **)&out6)) && out6) {
+                DXGI_OUTPUT_DESC1 d1;
+                if (SUCCEEDED(out6->lpVtbl->GetDesc1(out6, &d1))) {
+                    if (d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                        d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+                        any_hdr = 1;
+                    }
+                }
+                out6->lpVtbl->Release(out6);
+            }
+            out->lpVtbl->Release(out);
+            if (any_hdr) break;
+        }
+
+        if (!any_hdr) {
+            ad->lpVtbl->Release(ad);
+            continue;
+        }
+
+        if (!h_d3d) {
+            h_d3d = LoadLibraryW(L"d3d11.dll");
+            if (h_d3d) fn_dev = (D3D11CreateDeviceFn)GetProcAddress(h_d3d, "D3D11CreateDevice");
+        }
+        if (!fn_dev) {
+            ad->lpVtbl->Release(ad);
+            continue;
+        }
+
+        ID3D11Device *dev = NULL;
+        ID3D11DeviceContext *ctx = NULL;
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        if (FAILED(fn_dev((IDXGIAdapter *)ad, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0,
+                          &fl, 1, D3D11_SDK_VERSION, &dev, NULL, &ctx)) || !dev || !ctx) {
+            if (dev) dev->lpVtbl->Release(dev);
+            if (ctx) ctx->lpVtbl->Release(ctx);
+            ad->lpVtbl->Release(ad);
+            continue;
+        }
+
+        for (UINT oi = 0; ; oi++) {
+            IDXGIOutput *out = NULL;
+            if (ad->lpVtbl->EnumOutputs(ad, oi, &out) != S_OK || !out) break;
+            IDXGIOutput6 *out6 = NULL;
+            if (SUCCEEDED(out->lpVtbl->QueryInterface(out, &kIID_IDXGIOutput6, (void **)&out6)) && out6) {
+                DXGI_OUTPUT_DESC1 d1;
+                if (SUCCEEDED(out6->lpVtbl->GetDesc1(out6, &d1)) &&
+                    (d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                     d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)) {
+                    DXGI_FORMAT fmts[2] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM };
+                    IDXGIOutputDuplication *dup = NULL;
+                    if (SUCCEEDED(out6->lpVtbl->DuplicateOutput1(out6, (IUnknown *)dev, 0, 2, fmts, &dup)) && dup) {
+                        IDXGIResource *res = NULL;
+                        DXGI_OUTDUPL_FRAME_INFO fi;
+                        HRESULT hr = dup->lpVtbl->AcquireNextFrame(dup, 120, &fi, &res);
+                        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                            hr = dup->lpVtbl->AcquireNextFrame(dup, 120, &fi, &res);
+                        }
+                        if (SUCCEEDED(hr) && res) {
+                            ID3D11Texture2D *tex = NULL;
+                            if (SUCCEEDED(res->lpVtbl->QueryInterface(res, &kIID_ID3D11Texture2D, (void **)&tex)) && tex) {
+                                D3D11_TEXTURE2D_DESC td;
+                                tex->lpVtbl->GetDesc(tex, &td);
+                                D3D11_TEXTURE2D_DESC sd = td;
+                                sd.Usage = D3D11_USAGE_STAGING;
+                                sd.BindFlags = 0;
+                                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                                sd.MiscFlags = 0;
+                                ID3D11Texture2D *stg = NULL;
+                                if (SUCCEEDED(dev->lpVtbl->CreateTexture2D(dev, &sd, NULL, &stg)) && stg) {
+                                    ctx->lpVtbl->CopyResource(ctx, (ID3D11Resource *)stg, (ID3D11Resource *)tex);
+                                    D3D11_MAPPED_SUBRESOURCE map;
+                                    if (SUCCEEDED(ctx->lpVtbl->Map(ctx, (ID3D11Resource *)stg, 0, D3D11_MAP_READ, 0, &map))) {
+                                        int ox = d1.DesktopCoordinates.left - vx;
+                                        int oy = d1.DesktopCoordinates.top - vy;
+                                        int mw = (int)td.Width;
+                                        int mh = (int)td.Height;
+                                        // scRGB 1.0 = 80 nits; typical Windows SDR content brightness ~240 nits (3.0)
+                                        float sdr_scale = 3.0f;
+                                        for (int y = 0; y < mh; y++) {
+                                            int dy = oy + y;
+                                            if (dy < 0 || dy >= vh) continue;
+                                            const uint8_t *srow = (const uint8_t *)map.pData + (size_t)y * (size_t)map.RowPitch;
+                                            for (int x = 0; x < mw; x++) {
+                                                int dx = ox + x;
+                                                if (dx < 0 || dx >= vw) continue;
+                                                uint8_t *dp = dst_bgra + ((size_t)dy * (size_t)vw + (size_t)dx) * 4;
+                                                if (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                                                    const uint16_t *hp = (const uint16_t *)(srow + (size_t)x * 8);
+                                                    float fr = fp16_to_f32(hp[0]);
+                                                    float fg = fp16_to_f32(hp[1]);
+                                                    float fb = fp16_to_f32(hp[2]);
+                                                    dp[2] = linear_hdr_to_srgb_u8(fr, sdr_scale);
+                                                    dp[1] = linear_hdr_to_srgb_u8(fg, sdr_scale);
+                                                    dp[0] = linear_hdr_to_srgb_u8(fb, sdr_scale);
+                                                    dp[3] = 255;
+                                                } else if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                                                    const uint8_t *sp = srow + (size_t)x * 4;
+                                                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+                                                }
+                                            }
+                                        }
+                                        ctx->lpVtbl->Unmap(ctx, (ID3D11Resource *)stg, 0);
+                                    }
+                                    stg->lpVtbl->Release(stg);
+                                }
+                                tex->lpVtbl->Release(tex);
+                            }
+                            res->lpVtbl->Release(res);
+                            dup->lpVtbl->ReleaseFrame(dup);
+                        }
+                        dup->lpVtbl->Release(dup);
+                    }
+                }
+                out6->lpVtbl->Release(out6);
+            }
+            out->lpVtbl->Release(out);
+        }
+
+        ctx->lpVtbl->Release(ctx);
+        dev->lpVtbl->Release(dev);
+        ad->lpVtbl->Release(ad);
+    }
+
+    fac->lpVtbl->Release(fac);
+    FreeLibrary(h_dxgi);
+    if (h_d3d) FreeLibrary(h_d3d);
+}
+
 static HBITMAP capture_screen_dib(int vx, int vy, int vw, int vh, int include_cursor, uint8_t **out_bgra) {
     if (vw <= 0 || vh <= 0 || out_bgra == NULL) return NULL;
     *out_bgra = NULL;
@@ -135,6 +371,8 @@ static HBITMAP capture_screen_dib(int vx, int vy, int vw, int vh, int include_cu
     }
     HGDIOBJ old = SelectObject(mem, dib);
     BitBlt(mem, 0, 0, vw, vh, scr, vx, vy, SRCCOPY | CAPTUREBLT);
+    GdiFlush();
+    patch_hdr_outputs_dxgi(*out_bgra, vx, vy, vw, vh);
     if (include_cursor) draw_cursor_into_dc(mem, vx, vy);
     SelectObject(mem, old);
     DeleteDC(mem);
@@ -165,14 +403,7 @@ static uint64_t make_capture_from_bgra_crop(const uint8_t *bgra, int full_w, int
             dst[x * 4 + 3] = 255;
         }
     }
-
-    RsCaptureBuf *cap = (RsCaptureBuf *)calloc(1, sizeof(RsCaptureBuf));
-    if (cap == NULL) { free(rgba); return 0; }
-    cap->w = (uint32_t)rw;
-    cap->h = (uint32_t)rh;
-    cap->rgba = rgba;
-    if (title != NULL) strncpy(cap->title, title, sizeof(cap->title) - 1);
-    return (uint64_t)(uintptr_t)cap;
+    return rs_cap_create_from_rgba((uint32_t)rw, (uint32_t)rh, rgba, title);
 }
 
 // ============================================================================
@@ -213,133 +444,38 @@ static BOOL CALLBACK enum_hover_cb(HWND hwnd, LPARAM lp) {
 }
 
 // ============================================================================
-// Sub-4ms Instant-Show + Progressive Background-Freeze Region Overlay
+// Synchronous Frozen-Screen Region Overlay (freezes menus & tooltips cleanly!)
 // ============================================================================
 typedef struct {
-    HWND          hwnd;
-    int           vx, vy, vw, vh;
-    int           include_cursor;
-    int           bench_only;
-    double        t_start_ms;
-    double        t_first_paint_ms;
-    double        t_stage1_ms;
-    double        t_full_frozen_ms;
+    HWND     hwnd;
+    int      vx, vy, vw, vh;
+    int      bench_only;
+    double   t_start_ms;
+    double   t_capture_ms;
+    double   t_first_paint_ms;
 
-    // Active monitor local bounds (captured FIRST!)
-    RECT          pri_rc;
-    volatile LONG stage1_ready;
-    volatile LONG full_ready;
-    HANDLE        cap_thread;
+    HBITMAP  bmp_bright;
+    uint8_t *bits_bright;
+    HBITMAP  bmp_dim;
+    uint8_t *bits_dim;
+    HBITMAP  bmp_back;
+    HDC      dc_bright;
+    HDC      dc_dim;
+    HDC      dc_back;
+    HFONT    font_mono;
 
-    HBITMAP       bmp_bright;
-    uint8_t      *bits_bright;
-    HBITMAP       bmp_dim;
-    uint8_t      *bits_dim;
-    HBITMAP       bmp_back;
-    HDC           dc_bright;
-    HDC           dc_dim;
-    HDC           dc_back;
-    HFONT         font_mono;
-    int           layered_active;
+    int      mouse_x, mouse_y;
+    int      dragging;
+    int      start_x, start_y;
+    int      has_hover;
+    RECT     hover_rc;
+    char     hover_title[256];
 
-    int           mouse_x, mouse_y;
-    int           dragging;
-    int           start_x, start_y;
-    int           has_hover;
-    RECT          hover_rc;
-    char          hover_title[256];
-
-    int           done;
-    int           confirmed;
-    RECT          result_rc;
-    char          result_title[256];
+    int      done;
+    int      confirmed;
+    RECT     result_rc;
+    char     result_title[256];
 } OverlayState;
-
-typedef struct {
-    RECT list[16];
-    int  count;
-    RECT skip_rc;
-} OtherMons;
-
-static BOOL CALLBACK enum_other_mons_cb(HMONITOR hm, HDC dc, LPRECT r, LPARAM lp) {
-    (void)hm; (void)dc;
-    OtherMons *om = (OtherMons *)lp;
-    if (r->left == om->skip_rc.left && r->top == om->skip_rc.top &&
-        r->right == om->skip_rc.right && r->bottom == om->skip_rc.bottom) {
-        return TRUE;
-    }
-    if (om->count < 16) om->list[om->count++] = *r;
-    return TRUE;
-}
-
-static DWORD WINAPI progressive_capture_thread(LPVOID arg) {
-    OverlayState *st = (OverlayState *)arg;
-    HDC scr = GetDC(NULL);
-    if (scr == NULL) return 0;
-
-    // Allocate DIBs off the UI thread so UI hits screen in < 5 ms!
-    st->dc_bright  = CreateCompatibleDC(scr);
-    st->dc_dim     = CreateCompatibleDC(scr);
-    st->dc_back    = CreateCompatibleDC(scr);
-    st->bmp_bright = create_topdown_dib(st->dc_bright, st->vw, st->vh, &st->bits_bright);
-    st->bmp_dim    = create_topdown_dib(st->dc_dim,    st->vw, st->vh, &st->bits_dim);
-    st->bmp_back   = CreateCompatibleBitmap(scr, st->vw, st->vh);
-    if (!st->bmp_bright || !st->bmp_dim || !st->bmp_back) {
-        ReleaseDC(NULL, scr);
-        return 0;
-    }
-    SelectObject(st->dc_bright, st->bmp_bright);
-    SelectObject(st->dc_dim,    st->bmp_dim);
-    SelectObject(st->dc_back,   st->bmp_back);
-
-    // Stage 1: Capture cursor's active monitor FIRST (~23 ms) + 64-bit SWAR dim (~1.8 ms)!
-    int px = st->pri_rc.left;
-    int py = st->pri_rc.top;
-    int pw = st->pri_rc.right - st->pri_rc.left;
-    int ph = st->pri_rc.bottom - st->pri_rc.top;
-    if (pw > 0 && ph > 0) {
-        BitBlt(st->dc_bright, px, py, pw, ph, scr, st->vx + px, st->vy + py, SRCCOPY);
-        if (st->include_cursor) draw_cursor_into_dc(st->dc_bright, st->vx, st->vy);
-        dim_bgra_rect_swar(st->bits_bright, st->bits_dim, st->vw, px, py, pw, ph);
-    }
-    st->t_stage1_ms = perf_now_ms() - st->t_start_ms;
-    InterlockedExchange(&st->stage1_ready, 1);
-    if (st->hwnd != NULL && IsWindow(st->hwnd)) {
-        PostMessageW(st->hwnd, WM_RS_CAP_READY, 1, 0);
-    }
-
-    // Stage 2: Capture remaining monitors seamlessly in background
-    OtherMons om;
-    ZeroMemory(&om, sizeof(om));
-    om.skip_rc.left   = st->vx + st->pri_rc.left;
-    om.skip_rc.top    = st->vy + st->pri_rc.top;
-    om.skip_rc.right  = st->vx + st->pri_rc.right;
-    om.skip_rc.bottom = st->vy + st->pri_rc.bottom;
-    EnumDisplayMonitors(NULL, NULL, enum_other_mons_cb, (LPARAM)&om);
-
-    for (int i = 0; i < om.count; i++) {
-        int ox = om.list[i].left - st->vx;
-        int oy = om.list[i].top - st->vy;
-        int ow = om.list[i].right - om.list[i].left;
-        int oh = om.list[i].bottom - om.list[i].top;
-        if (ox < 0) { ow += ox; ox = 0; }
-        if (oy < 0) { oh += oy; oy = 0; }
-        if (ox + ow > st->vw) ow = st->vw - ox;
-        if (oy + oh > st->vh) oh = st->vh - oy;
-        if (ow > 0 && oh > 0) {
-            BitBlt(st->dc_bright, ox, oy, ow, oh, scr, st->vx + ox, st->vy + oy, SRCCOPY);
-            dim_bgra_rect_swar(st->bits_bright, st->bits_dim, st->vw, ox, oy, ow, oh);
-        }
-    }
-
-    ReleaseDC(NULL, scr);
-    st->t_full_frozen_ms = perf_now_ms() - st->t_start_ms;
-    InterlockedExchange(&st->full_ready, 1);
-    if (st->hwnd != NULL && IsWindow(st->hwnd)) {
-        PostMessageW(st->hwnd, WM_RS_CAP_READY, 2, 0);
-    }
-    return 0;
-}
 
 static void update_hover_window(HWND hwnd, OverlayState *st) {
     HoverSearch hs;
@@ -371,54 +507,6 @@ static void draw_round_pill(HDC dc, int x, int y, int w, int h, COLORREF bg, COL
 }
 
 static void paint_overlay(HWND hwnd, OverlayState *st) {
-    int ready_full = (InterlockedCompareExchange(&st->full_ready, 0, 0) != 0);
-    int ready_s1   = (InterlockedCompareExchange(&st->stage1_ready, 0, 0) != 0);
-
-    // Phase 0 (< 25 ms): Ultra-fast translucent WS_EX_LAYERED crosshair scrim (sub-5ms!)
-    if (!ready_full) {
-        PAINTSTRUCT ps;
-        HDC wdc = BeginPaint(hwnd, &ps);
-        // Only fill the dirty/clip rect instead of all 7.37M pixels on every paint
-        HBRUSH br = CreateSolidBrush(RGB(10, 10, 14));
-        FillRect(wdc, &ps.rcPaint, br);
-        DeleteObject(br);
-
-        HPEN cpen = CreatePen(PS_SOLID, 2, RGB(255, 24, 64));
-        HGDIOBJ ocp = SelectObject(wdc, cpen);
-        MoveToEx(wdc, 0, st->mouse_y, NULL);
-        LineTo(wdc, st->vw, st->mouse_y);
-        MoveToEx(wdc, st->mouse_x, 0, NULL);
-        LineTo(wdc, st->mouse_x, st->vh);
-        SelectObject(wdc, ocp);
-        DeleteObject(cpen);
-
-        if (st->dragging) {
-            int lx = st->start_x < st->mouse_x ? st->start_x : st->mouse_x;
-            int rx = st->start_x > st->mouse_x ? st->start_x : st->mouse_x;
-            int ty = st->start_y < st->mouse_y ? st->start_y : st->mouse_y;
-            int by = st->start_y > st->mouse_y ? st->start_y : st->mouse_y;
-            HPEN pen = CreatePen(PS_SOLID, 2, RGB(255, 24, 64));
-            HGDIOBJ op = SelectObject(wdc, pen);
-            HGDIOBJ ob = SelectObject(wdc, GetStockObject(NULL_BRUSH));
-            Rectangle(wdc, lx, ty, rx, by);
-            SelectObject(wdc, ob);
-            SelectObject(wdc, op);
-            DeleteObject(pen);
-        }
-        EndPaint(hwnd, &ps);
-        if (st->t_first_paint_ms == 0.0) {
-            st->t_first_paint_ms = perf_now_ms() - st->t_start_ms;
-        }
-        (void)ready_s1;
-        return;
-    }
-
-    // Phase 1: Full opaque frozen multi-monitor bitmap + 8x pixel magnifier loupe!
-    if (st->layered_active) {
-        st->layered_active = 0;
-        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-    }
-
     HDC dc = st->dc_back;
     BitBlt(dc, 0, 0, st->vw, st->vh, st->dc_dim, 0, 0, SRCCOPY);
 
@@ -488,7 +576,9 @@ static void paint_overlay(HWND hwnd, OverlayState *st) {
 
     POINT cur_scr = { st->vx + st->mouse_x, st->vy + st->mouse_y };
     HMONITOR hmon = MonitorFromPoint(cur_scr, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi = { sizeof(mi) };
+    MONITORINFO mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
     int mon_l = 0, mon_t = 0, mon_r = st->vw, mon_b = st->vh;
     if (GetMonitorInfoW(hmon, &mi)) {
         mon_l = mi.rcMonitor.left - st->vx;
@@ -545,30 +635,22 @@ static void paint_overlay(HWND hwnd, OverlayState *st) {
     HDC wdc = BeginPaint(hwnd, &ps);
     BitBlt(wdc, 0, 0, st->vw, st->vh, dc, 0, 0, SRCCOPY);
     EndPaint(hwnd, &ps);
+
+    if (st->t_first_paint_ms == 0.0) {
+        st->t_first_paint_ms = perf_now_ms() - st->t_start_ms;
+        if (st->bench_only) st->done = 1;
+    }
 }
 
 static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     OverlayState *st = (OverlayState *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
     case WM_SETCURSOR:
-        SetCursor(LoadCursorW(NULL, IDC_CROSS));
+        SetCursor(LoadCursorW(NULL, MAKEINTRESOURCEW((ULONG_PTR)IDC_CROSS)));
         return TRUE;
 
     case WM_ERASEBKGND:
         return 1;
-
-    case WM_RS_CAP_READY:
-        if (st != NULL) {
-            if (wp == 2) {
-                update_hover_window(hwnd, st);
-                InvalidateRect(hwnd, NULL, FALSE);
-                if (st->bench_only) {
-                    st->done = 1;
-                    PostQuitMessage(0);
-                }
-            }
-        }
-        return 0;
 
     case WM_PAINT:
         if (st != NULL) {
@@ -581,9 +663,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         if (st != NULL) {
             st->mouse_x = GET_X_LPARAM(lp);
             st->mouse_y = GET_Y_LPARAM(lp);
-            if (!st->dragging && InterlockedCompareExchange(&st->full_ready, 0, 0)) {
-                update_hover_window(hwnd, st);
-            }
+            if (!st->dragging) update_hover_window(hwnd, st);
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
@@ -622,31 +702,29 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                 st->confirmed = 1;
                 st->done = 1;
             }
-            if (st->done) PostQuitMessage(0);
         }
         return 0;
 
     case WM_RBUTTONDOWN:
-        if (st != NULL) { st->confirmed = 0; st->done = 1; PostQuitMessage(0); }
+        if (st != NULL) { st->confirmed = 0; st->done = 1; }
         return 0;
 
     case WM_KEYDOWN:
         if (st != NULL) {
             if (wp == VK_ESCAPE) {
-                st->confirmed = 0; st->done = 1; PostQuitMessage(0);
+                st->confirmed = 0; st->done = 1;
             } else if (wp == VK_SPACE && st->has_hover && !st->dragging) {
                 st->result_rc = st->hover_rc;
                 strncpy(st->result_title, st->hover_title, sizeof(st->result_title) - 1);
-                st->confirmed = 1; st->done = 1; PostQuitMessage(0);
+                st->confirmed = 1; st->done = 1;
             } else if (wp == 'C' || wp == 'c') {
-                if (InterlockedCompareExchange(&st->full_ready, 0, 0) &&
-                    st->mouse_x >= 0 && st->mouse_x < st->vw && st->mouse_y >= 0 && st->mouse_y < st->vh) {
+                if (st->mouse_x >= 0 && st->mouse_x < st->vw && st->mouse_y >= 0 && st->mouse_y < st->vh) {
                     const uint8_t *p = st->bits_bright + ((size_t)st->mouse_y * (size_t)st->vw + (size_t)st->mouse_x) * 4;
                     char hex[16];
                     snprintf(hex, sizeof(hex), "#%02X%02X%02X", p[2], p[1], p[0]);
                     rs_clipboard_set_text((const uint8_t *)hex, strlen(hex));
                 }
-                st->confirmed = 0; st->done = 1; PostQuitMessage(0);
+                st->confirmed = 0; st->done = 1;
             } else if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN) {
                 POINT pt;
                 if (GetCursorPos(&pt)) {
@@ -679,27 +757,39 @@ static uint64_t run_region_overlay_internal(int32_t include_cursor, int32_t *out
     OverlayState st;
     ZeroMemory(&st, sizeof(st));
     st.vx = vx; st.vy = vy; st.vw = vw; st.vh = vh;
-    st.include_cursor = include_cursor;
     st.bench_only = bench_only;
     st.t_start_ms = t0;
-    st.layered_active = 1;
 
     POINT cur_pt;
     GetCursorPos(&cur_pt);
     st.mouse_x = cur_pt.x - vx;
     st.mouse_y = cur_pt.y - vy;
 
-    // Identify active monitor for Stage 1 priority capture
-    HMONITOR hmon = MonitorFromPoint(cur_pt, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi = { sizeof(mi) };
-    if (GetMonitorInfoW(hmon, &mi)) {
-        st.pri_rc.left   = mi.rcMonitor.left - vx;
-        st.pri_rc.top    = mi.rcMonitor.top - vy;
-        st.pri_rc.right  = mi.rcMonitor.right - vx;
-        st.pri_rc.bottom = mi.rcMonitor.bottom - vy;
-    } else {
-        st.pri_rc.left = 0; st.pri_rc.top = 0; st.pri_rc.right = vw; st.pri_rc.bottom = vh;
+    // 1. Freeze the ENTIRE virtual screen BEFORE creating/focusing the overlay window!
+    // This guarantees context menus, hover tooltips, and animations are captured intact.
+    HDC scr = GetDC(NULL);
+    if (scr == NULL) return 0;
+    st.dc_bright  = CreateCompatibleDC(scr);
+    st.dc_dim     = CreateCompatibleDC(scr);
+    st.dc_back    = CreateCompatibleDC(scr);
+    st.bmp_bright = create_topdown_dib(st.dc_bright, vw, vh, &st.bits_bright);
+    st.bmp_dim    = create_topdown_dib(st.dc_dim,    vw, vh, &st.bits_dim);
+    st.bmp_back   = CreateCompatibleBitmap(scr, vw, vh);
+    if (!st.dc_bright || !st.dc_dim || !st.dc_back || !st.bmp_bright || !st.bmp_dim || !st.bmp_back) {
+        ReleaseDC(NULL, scr);
+        goto cleanup;
     }
+    SelectObject(st.dc_bright, st.bmp_bright);
+    SelectObject(st.dc_dim,    st.bmp_dim);
+    SelectObject(st.dc_back,   st.bmp_back);
+
+    BitBlt(st.dc_bright, 0, 0, vw, vh, scr, vx, vy, SRCCOPY | CAPTUREBLT);
+    GdiFlush();
+    patch_hdr_outputs_dxgi(st.bits_bright, vx, vy, vw, vh);
+    if (include_cursor) draw_cursor_into_dc(st.dc_bright, vx, vy);
+    dim_bgra_rect_swar(st.bits_bright, st.bits_dim, vw, 0, 0, vw, vh);
+    ReleaseDC(NULL, scr);
+    st.t_capture_ms = perf_now_ms() - t0;
 
     static const wchar_t *kClass = L"RedshotRegionOverlayClass";
     WNDCLASSEXW wc;
@@ -707,43 +797,30 @@ static uint64_t run_region_overlay_internal(int32_t include_cursor, int32_t *out
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = overlay_wnd_proc;
     wc.hInstance = GetModuleHandleW(NULL);
-    wc.hCursor = LoadCursorW(NULL, IDC_CROSS);
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW((ULONG_PTR)IDC_CROSS));
     wc.lpszClassName = kClass;
     RegisterClassExW(&wc);
-
-    // 1. Kick off background desktop capture immediately AT t=0!
-    st.cap_thread = CreateThread(NULL, 0, progressive_capture_thread, &st, 0, NULL);
-
-    // 2. Simultaneously create & show translucent crosshair overlay (< 6 ms!) excluded from DWM capture!
-    HWND hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-        kClass, L"Redshot Capture",
-        WS_POPUP,
-        vx, vy, vw, vh,
-        NULL, NULL, GetModuleHandleW(NULL), NULL
-    );
-    if (hwnd == NULL) {
-        if (st.cap_thread) { WaitForSingleObject(st.cap_thread, 4000); CloseHandle(st.cap_thread); }
-        return 0;
-    }
-    st.hwnd = hwnd;
-
-    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)&st);
-    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    SetLayeredWindowAttributes(hwnd, 0, 124, LWA_ALPHA);
-    ShowWindow(hwnd, SW_SHOWNA);
-    UpdateWindow(hwnd); // First paint on screen in ~5-8 ms!
-    SetForegroundWindow(hwnd);
-    SetFocus(hwnd);
 
     st.font_mono = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
 
-    // If background capture already finished before we entered the loop, trigger repaint immediately
-    if (InterlockedCompareExchange(&st.full_ready, 0, 0)) {
-        PostMessageW(hwnd, WM_RS_CAP_READY, 2, 0);
-    }
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        kClass, L"Redshot Capture",
+        WS_POPUP,
+        vx, vy, vw, vh,
+        NULL, NULL, GetModuleHandleW(NULL), NULL
+    );
+    if (hwnd == NULL) goto cleanup;
+    st.hwnd = hwnd;
+
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)&st);
+    update_hover_window(hwnd, &st);
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
 
     MSG msg;
     while (!st.done && GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -751,16 +828,12 @@ static uint64_t run_region_overlay_internal(int32_t include_cursor, int32_t *out
         DispatchMessageW(&msg);
     }
 
-    if (st.cap_thread != NULL) {
-        WaitForSingleObject(st.cap_thread, 4000);
-        CloseHandle(st.cap_thread);
-    }
     DestroyWindow(hwnd);
 
     if (out_timings != NULL) {
         out_timings[0] = st.t_first_paint_ms;
-        out_timings[1] = st.t_stage1_ms;
-        out_timings[2] = st.t_full_frozen_ms;
+        out_timings[1] = st.t_capture_ms;
+        out_timings[2] = st.t_first_paint_ms;
     }
 
     uint64_t handle = 0;
@@ -786,10 +859,28 @@ static uint64_t run_region_overlay_internal(int32_t include_cursor, int32_t *out
     if (st.bmp_dim)    DeleteObject(st.bmp_dim);
     if (st.bmp_back)   DeleteObject(st.bmp_back);
     return handle;
+
+cleanup:
+    if (st.font_mono) DeleteObject(st.font_mono);
+    if (st.dc_bright) DeleteDC(st.dc_bright);
+    if (st.dc_dim)    DeleteDC(st.dc_dim);
+    if (st.dc_back)   DeleteDC(st.dc_back);
+    if (st.bmp_bright) DeleteObject(st.bmp_bright);
+    if (st.bmp_dim)    DeleteObject(st.bmp_dim);
+    if (st.bmp_back)   DeleteObject(st.bmp_back);
+    return 0;
 }
 
 uint64_t rs_capture_region_interactive(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len) {
     return run_region_overlay_internal(include_cursor, out_rect, out_rect_len, 0, NULL);
+}
+
+int32_t rs_select_region_rect(int32_t *out_rect, size_t out_rect_len) {
+    if (out_rect == NULL || out_rect_len < 4) return 0;
+    uint64_t h = run_region_overlay_internal(0, out_rect, out_rect_len, 0, NULL);
+    if (h == 0) return 0;
+    rs_cap_free(h);
+    return (out_rect[2] >= 16 && out_rect[3] >= 16) ? 1 : 0;
 }
 
 int32_t rs_bench_region_overlay(double *out_ms, size_t out_len) {
@@ -860,6 +951,131 @@ uint64_t rs_capture_rect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t inc
     return cap;
 }
 
+// ============================================================================
+// Window Discovery by Title Substring & Window Listing (for Agent / CLI Use)
+// ============================================================================
+static int wcs_contains_ci(const wchar_t *hay, const wchar_t *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = wcslen(needle);
+    size_t hlen = wcslen(hay);
+    if (nlen > hlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (_wcsnicmp(hay + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static int get_clamped_win_rect(HWND hwnd, RECT *out_r) {
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return 0;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return 0;
+    }
+    RECT r;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r)))) {
+        if (!GetWindowRect(hwnd, &r)) return 0;
+    }
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (r.left < vx) r.left = vx;
+    if (r.top < vy) r.top = vy;
+    if (r.right > vr) r.right = vr;
+    if (r.bottom > vb) r.bottom = vb;
+    if ((r.right - r.left) < 32 || (r.bottom - r.top) < 32) return 0;
+    *out_r = r;
+    return 1;
+}
+
+typedef struct {
+    wchar_t query[256];
+    int     found;
+    RECT    rc;
+    wchar_t title[256];
+} FindWinCtx;
+
+static BOOL CALLBACK enum_find_win_cb(HWND hwnd, LPARAM lp) {
+    FindWinCtx *ctx = (FindWinCtx *)lp;
+    wchar_t wt[256];
+    int tlen = GetWindowTextW(hwnd, wt, 256);
+    if (tlen <= 0) return TRUE;
+    if (!wcs_contains_ci(wt, ctx->query)) return TRUE;
+    RECT r;
+    if (!get_clamped_win_rect(hwnd, &r)) return TRUE;
+    ctx->found = 1;
+    ctx->rc = r;
+    wcsncpy(ctx->title, wt, 255);
+    ctx->title[255] = L'\0';
+    return FALSE; // Stop at top-most matching window in Z-order
+}
+
+int32_t rs_find_window_rect(const uint8_t *query_utf8, size_t query_len,
+                            int32_t *out_rect, size_t out_rect_len,
+                            uint8_t *out_title, size_t out_title_cap) {
+    if (!query_utf8 || query_len == 0 || !out_rect || out_rect_len < 4) return 0;
+    FindWinCtx ctx;
+    ZeroMemory(&ctx, sizeof(ctx));
+    int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)query_utf8, (int)query_len, ctx.query, 255);
+    if (wn <= 0) return 0;
+    ctx.query[wn] = L'\0';
+
+    EnumWindows(enum_find_win_cb, (LPARAM)&ctx);
+    if (!ctx.found) return 0;
+
+    out_rect[0] = ctx.rc.left;
+    out_rect[1] = ctx.rc.top;
+    out_rect[2] = ctx.rc.right - ctx.rc.left;
+    out_rect[3] = ctx.rc.bottom - ctx.rc.top;
+
+    if (out_title && out_title_cap > 0) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, ctx.title, -1, (char *)out_title, (int)out_title_cap, NULL, NULL);
+        return (n > 1) ? (n - 1) : 1;
+    }
+    return 1;
+}
+
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   len;
+} ListWinCtx;
+
+static BOOL CALLBACK enum_list_win_cb(HWND hwnd, LPARAM lp) {
+    ListWinCtx *ctx = (ListWinCtx *)lp;
+    wchar_t wt[256];
+    int tlen = GetWindowTextW(hwnd, wt, 256);
+    if (tlen <= 0) return TRUE;
+    RECT r;
+    if (!get_clamped_win_rect(hwnd, &r)) return TRUE;
+
+    char u8[384];
+    int n = WideCharToMultiByte(CP_UTF8, 0, wt, -1, u8, sizeof(u8), NULL, NULL);
+    if (n <= 1) return TRUE;
+    for (int i = 0; u8[i] != '\0'; i++) {
+        if (u8[i] == '\t' || u8[i] == '\r' || u8[i] == '\n') u8[i] = ' ';
+    }
+
+    char line[512];
+    int ln = snprintf(line, sizeof(line), "%ld,%ld,%ld,%ld\t%s\n",
+                      (long)r.left, (long)r.top, (long)(r.right - r.left), (long)(r.bottom - r.top), u8);
+    if (ln > 0 && ctx->len + (size_t)ln < ctx->cap) {
+        memcpy(ctx->buf + ctx->len, line, (size_t)ln);
+        ctx->len += (size_t)ln;
+    }
+    return TRUE;
+}
+
+int32_t rs_list_windows(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) return 0;
+    ListWinCtx ctx;
+    ctx.buf = out_buf;
+    ctx.cap = out_cap;
+    ctx.len = 0;
+    EnumWindows(enum_list_win_cb, (LPARAM)&ctx);
+    return (int32_t)ctx.len;
+}
+
 int32_t rs_cap_get_dims(uint64_t handle, uint32_t *out_wh, size_t out_wh_len) {
     RsCaptureBuf *cap = (RsCaptureBuf *)(uintptr_t)handle;
     if (cap == NULL || out_wh == NULL || out_wh_len < 2) return 0;
@@ -913,7 +1129,7 @@ int32_t rs_show_post_capture_menu(int32_t width, int32_t height) {
     AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, hdr);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, RS_DEST_CLIPBOARD,        L"&Copy to Clipboard");
-    AppendMenuW(menu, MF_STRING, RS_DEST_EDITOR,           L"Open in &Vulkan Editor");
+    AppendMenuW(menu, MF_STRING, RS_DEST_EDITOR,           L"Open in &Editor");
     AppendMenuW(menu, MF_STRING, RS_DEST_OCR_CLIPBOARD,    L"Copy &Text (Local OCR)");
     AppendMenuW(menu, MF_STRING, RS_DEST_PIN_TO_SCREEN,    L"&Pin to Screen (Float)");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);

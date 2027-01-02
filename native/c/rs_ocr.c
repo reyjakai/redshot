@@ -1,5 +1,6 @@
 // rs_ocr.c — Offline local Windows 11 Neural OCR via WinRT Windows.Media.Ocr
-// Zero external DLLs, zero cloud calls: converts RGBA8 -> SoftwareBitmap -> OcrEngine.
+// Runs on a dedicated MTA worker thread so RoInitialize(RO_INIT_MULTITHREADED) never
+// conflicts with the GUI thread's STA COM apartment, and preserves line breaks via OcrResult.Lines!
 
 #include "rs_native.h"
 
@@ -13,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Local IID definitions to avoid missing WinRT GUID symbols in uuid.lib
 static const IID RS_IID_ISoftwareBitmapFactory =
     {0xc99feb69, 0x2d62, 0x4d47, {0xa6, 0xb3, 0x4f, 0xdb, 0x6a, 0x07, 0xfd, 0xf8}};
 static const IID RS_IID_IOcrEngineStatics =
@@ -44,11 +44,32 @@ static HSTRING make_hs(const wchar_t *s) {
     return h;
 }
 
-int32_t rs_ocr_extract_rgba(uint32_t w, uint32_t h, const uint8_t *rgba, size_t rgba_len,
-                            uint8_t *out_utf8, size_t out_cap) {
-    if (rgba == NULL || w == 0 || h == 0 || out_utf8 == NULL || out_cap == 0) return 0;
-    if (rgba_len < (size_t)w * (size_t)h * 4) return 0;
+typedef struct {
+    uint32_t       w;
+    uint32_t       h;
+    const uint8_t *rgba;
+    uint8_t       *out_utf8;
+    size_t         out_cap;
+    int32_t        out_n;
+} OcrJob;
 
+static void append_utf8_hstring(HSTRING hs, uint8_t *out, size_t cap, size_t *pos, int add_newline) {
+    if (!hs || !out || !pos || *pos >= cap) return;
+    UINT32 wlen = 0;
+    const wchar_t *wstr = WindowsGetStringRawBuffer(hs, &wlen);
+    if (!wstr || wlen == 0) return;
+    if (add_newline && *pos + 2 <= cap) {
+        out[(*pos)++] = '\r';
+        out[(*pos)++] = '\n';
+    }
+    int rem = (int)(cap - *pos);
+    if (rem <= 0) return;
+    int n = WideCharToMultiByte(CP_UTF8, 0, wstr, (int)wlen, (char *)(out + *pos), rem, NULL, NULL);
+    if (n > 0) *pos += (size_t)n;
+}
+
+static DWORD WINAPI ocr_worker_thread(LPVOID arg) {
+    OcrJob *job = (OcrJob *)arg;
     HRESULT hr_ro = RoInitialize(RO_INIT_MULTITHREADED);
     int did_ro = SUCCEEDED(hr_ro);
 
@@ -64,7 +85,7 @@ int32_t rs_ocr_extract_rgba(uint32_t w, uint32_t h, const uint8_t *rgba, size_t 
     __FIAsyncOperation_1_Windows__CMedia__COcr__COcrResult *op = NULL;
     IAsyncInfo *ainfo = NULL;
     __x_ABI_CWindows_CMedia_COcr_CIOcrResult *res = NULL;
-    int32_t out_n = 0;
+    __FIVectorView_1_Windows__CMedia__COcr__COcrLine *lines = NULL;
 
     hs_sb = make_hs(L"Windows.Graphics.Imaging.SoftwareBitmap");
     HRESULT hr = RoGetActivationFactory(hs_sb, &RS_IID_ISoftwareBitmapFactory, (void **)&sb_fac);
@@ -73,8 +94,8 @@ int32_t rs_ocr_extract_rgba(uint32_t w, uint32_t h, const uint8_t *rgba, size_t 
     hr = sb_fac->lpVtbl->CreateWithAlpha(
         sb_fac,
         BitmapPixelFormat_Rgba8,
-        (INT32)w,
-        (INT32)h,
+        (INT32)job->w,
+        (INT32)job->h,
         BitmapAlphaMode_Premultiplied,
         &sb
     );
@@ -101,14 +122,13 @@ int32_t rs_ocr_extract_rgba(uint32_t w, uint32_t h, const uint8_t *rgba, size_t 
     hr = access->lpVtbl->GetBuffer(access, &dst, &cap);
     if (FAILED(hr) || dst == NULL) goto cleanup;
 
-    for (uint32_t y = 0; y < h; y++) {
+    for (uint32_t y = 0; y < job->h; y++) {
         size_t off = (size_t)plane.StartIndex + (size_t)y * (size_t)plane.Stride;
-        if (off + (size_t)w * 4 <= cap) {
-            memcpy(dst + off, rgba + (size_t)y * (size_t)w * 4, (size_t)w * 4);
+        if (off + (size_t)job->w * 4 <= cap) {
+            memcpy(dst + off, job->rgba + (size_t)y * (size_t)job->w * 4, (size_t)job->w * 4);
         }
     }
 
-    // Release & close buffer reference before running OCR
     access->lpVtbl->Release(access); access = NULL;
     __x_ABI_CWindows_CFoundation_CIClosable *cl_r = NULL;
     if (SUCCEEDED(mbr->lpVtbl->QueryInterface(mbr, &RS_IID_IClosable, (void **)&cl_r)) && cl_r) {
@@ -137,7 +157,8 @@ int32_t rs_ocr_extract_rgba(uint32_t w, uint32_t h, const uint8_t *rgba, size_t 
     hr = op->lpVtbl->QueryInterface(op, &RS_IID_IAsyncInfo, (void **)&ainfo);
     if (FAILED(hr) || ainfo == NULL) goto cleanup;
 
-    for (int wait = 0; wait < 400; wait++) {
+    // Wait up to 15 seconds on this dedicated MTA thread
+    for (int wait = 0; wait < 1500; wait++) {
         AsyncStatus st = Started;
         if (FAILED(ainfo->lpVtbl->get_Status(ainfo, &st)) || st != Started) break;
         Sleep(10);
@@ -146,18 +167,33 @@ int32_t rs_ocr_extract_rgba(uint32_t w, uint32_t h, const uint8_t *rgba, size_t 
     AsyncStatus final_st = Error;
     if (SUCCEEDED(ainfo->lpVtbl->get_Status(ainfo, &final_st)) && final_st == Completed) {
         if (SUCCEEDED(op->lpVtbl->GetResults(op, &res)) && res != NULL) {
-            if (SUCCEEDED(res->lpVtbl->get_Text(res, &hs_txt)) && hs_txt != NULL) {
-                UINT32 wlen = 0;
-                const wchar_t *wstr = WindowsGetStringRawBuffer(hs_txt, &wlen);
-                if (wstr != NULL && wlen > 0) {
-                    int n = WideCharToMultiByte(CP_UTF8, 0, wstr, (int)wlen, (char *)out_utf8, (int)out_cap, NULL, NULL);
-                    if (n > 0) out_n = n;
+            size_t pos = 0;
+            // Prefer per-line extraction so multi-line captures preserve line breaks!
+            if (SUCCEEDED(res->lpVtbl->get_Lines(res, &lines)) && lines != NULL) {
+                unsigned int n_lines = 0;
+                if (SUCCEEDED(lines->lpVtbl->get_Size(lines, &n_lines)) && n_lines > 0) {
+                    for (unsigned int i = 0; i < n_lines; i++) {
+                        __x_ABI_CWindows_CMedia_COcr_CIOcrLine *line = NULL;
+                        if (SUCCEEDED(lines->lpVtbl->GetAt(lines, i, &line)) && line != NULL) {
+                            HSTRING hs_line = NULL;
+                            if (SUCCEEDED(line->lpVtbl->get_Text(line, &hs_line)) && hs_line != NULL) {
+                                append_utf8_hstring(hs_line, job->out_utf8, job->out_cap, &pos, pos > 0);
+                                WindowsDeleteString(hs_line);
+                            }
+                            line->lpVtbl->Release(line);
+                        }
+                    }
                 }
             }
+            if (pos == 0 && SUCCEEDED(res->lpVtbl->get_Text(res, &hs_txt)) && hs_txt != NULL) {
+                append_utf8_hstring(hs_txt, job->out_utf8, job->out_cap, &pos, 0);
+            }
+            job->out_n = (int32_t)pos;
         }
     }
 
 cleanup:
+    if (lines) lines->lpVtbl->Release(lines);
     if (hs_txt) WindowsDeleteString(hs_txt);
     if (res) res->lpVtbl->Release(res);
     if (ainfo) ainfo->lpVtbl->Release(ainfo);
@@ -173,5 +209,25 @@ cleanup:
     if (hs_ocr) WindowsDeleteString(hs_ocr);
     if (hs_sb) WindowsDeleteString(hs_sb);
     if (did_ro) RoUninitialize();
-    return out_n;
+    return 0;
+}
+
+int32_t rs_ocr_extract_rgba(uint32_t w, uint32_t h, const uint8_t *rgba, size_t rgba_len,
+                            uint8_t *out_utf8, size_t out_cap) {
+    if (rgba == NULL || w == 0 || h == 0 || out_utf8 == NULL || out_cap == 0) return 0;
+    if (rgba_len < (size_t)w * (size_t)h * 4) return 0;
+
+    OcrJob job;
+    ZeroMemory(&job, sizeof(job));
+    job.w = w;
+    job.h = h;
+    job.rgba = rgba;
+    job.out_utf8 = out_utf8;
+    job.out_cap = out_cap;
+
+    HANDLE th = CreateThread(NULL, 0, ocr_worker_thread, &job, 0, NULL);
+    if (th == NULL) return 0;
+    WaitForSingleObject(th, 16000);
+    CloseHandle(th);
+    return job.out_n;
 }

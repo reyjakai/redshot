@@ -36,6 +36,7 @@ typedef void         *RsGC;
 #define RS_X_CW_EVENT_MASK       (1L << 11)
 
 #define RS_X_KEY_PRESS_MASK      (1L << 0)
+#define RS_X_KEY_RELEASE_MASK    (1L << 1)
 #define RS_X_BUTTON_PRESS_MASK   (1L << 2)
 #define RS_X_BUTTON_RELEASE_MASK (1L << 3)
 #define RS_X_POINTER_MOTION_MASK (1L << 6)
@@ -43,6 +44,7 @@ typedef void         *RsGC;
 #define RS_X_STRUCTURE_MASK      (1L << 17)
 
 #define RS_X_EV_KEY_PRESS        2
+#define RS_X_EV_KEY_RELEASE      3
 #define RS_X_EV_BUTTON_PRESS     4
 #define RS_X_EV_BUTTON_RELEASE   5
 #define RS_X_EV_MOTION_NOTIFY    6
@@ -59,6 +61,8 @@ typedef void         *RsGC;
 #define RS_XK_BackSpace          0xff08
 #define RS_XK_Return             0xff0d
 #define RS_XK_Escape             0xff1b
+#define RS_XK_Delete             0xffff
+#define RS_XK_space              0x0020
 #define RS_XK_Print              0xff61
 #define RS_XK_Left               0xff51
 #define RS_XK_Up                 0xff52
@@ -257,6 +261,7 @@ typedef struct {
     int         (*XDefineCursor)(RsDisplay *, RsWindow, RsCursor);
     int         (*XFreeCursor)(RsDisplay *, RsCursor);
     RsBool      (*XQueryPointer)(RsDisplay *, RsWindow, RsWindow *, RsWindow *, int *, int *, int *, int *, unsigned int *);
+    int         (*XWarpPointer)(RsDisplay *, RsWindow, RsWindow, int, int, unsigned int, unsigned int, int, int);
     int         (*XSendEvent)(RsDisplay *, RsWindow, RsBool, long, RsXEvent *);
     RsXErrorHandler (*XSetErrorHandler)(RsXErrorHandler);
 } RsX11Api;

@@ -2,12 +2,14 @@ namespace redshot_core
 
 // ============================================================================
 // Pure-Blood Self-Updater Logic (SemVer Compare, GitHub JSON, SHA-256 Verify)
-// Zero C, zero external DLLs: verifies SHA-256 with `std.crypto.sha256`!
+// Handles pre-release SemVer ordering, whitespace/tab/*binary SHA256SUMS rows,
+// exact asset filename matching, and executable magic verification.
 // ============================================================================
 
 pub const UPDATE_REPO: str = "reyjakai/redshot"
 
-pub fn parse_semver(raw: str) -> Option<(u32, u32, u32)> {
+/// Parses SemVer returning (major, minor, patch, is_prerelease).
+pub fn parse_semver_full(raw: str) -> Option<(u32, u32, u32, bool)> {
     let trimmed: str = raw.trim()
     let clean: str = if trimmed.starts_with("v") || trimmed.starts_with("V") {
         trimmed[1u64..trimmed.len()].clone()
@@ -20,18 +22,25 @@ pub fn parse_semver(raw: str) -> Option<(u32, u32, u32)> {
     }
     let maj: u32 = try { std.num.parse_u64(parts[0u64])?.to_u32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
     let min: u32 = try { std.num.parse_u64(parts[1u64])?.to_u32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
-    // Strip optional pre-release suffix like "-rc1" from patch
     let pat_parts: Vec<str> = parts[2u64].split("-")
+    let is_pre: bool = pat_parts.len() > 1u64
     let pat: u32 = try { std.num.parse_u64(pat_parts[0u64])?.to_u32() } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some((maj, min, pat, is_pre))
+}
+
+pub fn parse_semver(raw: str) -> Option<(u32, u32, u32)> {
+    let .Some((maj, min, pat, _)) = parse_semver_full(raw) else { return .None }
     .Some((maj, min, pat))
 }
 
 pub fn is_newer_version(current: str, candidate: str) -> bool {
-    let .Some((c_maj, c_min, c_pat)) = parse_semver(current) else { return false }
-    let .Some((n_maj, n_min, n_pat)) = parse_semver(candidate) else { return false }
+    let .Some((c_maj, c_min, c_pat, c_pre)) = parse_semver_full(current) else { return false }
+    let .Some((n_maj, n_min, n_pat, n_pre)) = parse_semver_full(candidate) else { return false }
     if n_maj != c_maj { return n_maj > c_maj }
     if n_min != c_min { return n_min > c_min }
-    n_pat > c_pat
+    if n_pat != c_pat { return n_pat > c_pat }
+    // A final release (e.g. 0.5.0) is newer than a pre-release of the same version (0.5.0-rc1)
+    c_pre && !n_pre
 }
 
 pub fn parse_release_tag(json_bytes: [u8]) -> Option<str> {
@@ -47,20 +56,70 @@ pub fn parse_release_tag(json_bytes: [u8]) -> Option<str> {
     }
 }
 
+priv fn is_hex_64(s: str) -> bool {
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    if bs.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let b: u8 = bs[i]
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 70u8)
+            || (b >= 97u8 && b <= 102u8)
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses standard SHA256SUMS.txt rows (`<64-hex><spaces/tabs>[*]<filename>`).
+/// Requires exact filename match (not a loose suffix match) and validates 64 hex chars.
 pub fn parse_sha256_for_asset(sums_text: str, asset_name: str) -> Option<str> {
+    if asset_name.is_empty() {
+        return .None
+    }
     for line in sums_text.lines() {
         let t: str = line.trim()
-        if t.is_empty() {
+        if t.is_empty() || t.starts_with("#") {
             continue
         }
-        if t.ends_with(asset_name) {
-            let parts: Vec<str> = t.split(" ")
-            if !parts.is_empty() {
-                let h: str = std.text.ascii_lower_str(parts[0u64].trim())
-                if h.len() == 64u64 {
-                    return .Some(h)
-                }
-            }
+        let bs: Vec<u8> = std.bytes.of_str(t)
+        let n: u64 = bs.len()
+        // Split first token (hash) from remaining filename token across spaces or tabs
+        let split_at: u64 = 0u64
+        while split_at < n && bs[split_at] != 32u8 && bs[split_at] != 9u8 {
+            split_at += 1u64
+        }
+        if split_at != 64u64 {
+            continue
+        }
+        let hash_raw: str = std.text.from_utf8_lossy(bs[0u64..split_at])
+        if !is_hex_64(hash_raw) {
+            continue
+        }
+        let name_start: u64 = split_at
+        while name_start < n && (bs[name_start] == 32u8 || bs[name_start] == 9u8) {
+            name_start += 1u64
+        }
+        if name_start < n && bs[name_start] == 42u8 {
+            // Strip optional '*' binary-mode prefix (`sha256sum -b`)
+            name_start += 1u64
+        }
+        if name_start >= n {
+            continue
+        }
+        let fname: str = std.text.from_utf8_lossy(bs[name_start..n]).trim()
+        // Strip optional "./" prefix if present
+        let clean_name: str = if fname.starts_with("./") {
+            fname[2u64..fname.len()].clone()
+        } else {
+            fname
+        }
+        if clean_name == asset_name {
+            return .Some(std.text.ascii_lower_str(hash_raw))
         }
     }
     .None

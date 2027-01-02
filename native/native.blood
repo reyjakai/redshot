@@ -1,11 +1,7 @@
 namespace redshot_native
 
 // ============================================================================
-// Pure-Blood Platform Layer + Minimal Win32/X11/Vulkan FFI Shims
-// On Linux: Image codecs, clipboard, Save As, OCR, Wayland grim/slurp, XDG
-// paths, autostart, notifications, and folder reveal are 100% pure Blood!
-// On Windows: Image codecs, CF_DIB+PNG encoding, file saving, timestamps,
-// LOCALAPPDATA, and the entire Vulkan Editor UI are 100% pure Blood!
+// Pure-Blood Platform Layer + Minimal Win32/X11 FFI Shims (Zero Vulkan!)
 // ============================================================================
 
 pub const CMD_NONE: i32 = 0
@@ -19,6 +15,8 @@ pub const CMD_QUIT: i32 = 7
 pub const CMD_SET_POST_ACTION: i32 = 8
 pub const CMD_CAPTURE_OCR: i32 = 9
 pub const CMD_CHECK_UPDATE: i32 = 10
+pub const CMD_CAPTURE_DELAYED: i32 = 11
+pub const CMD_TOGGLE_RECORD: i32 = 12
 
 pub const DEST_CANCEL: i32 = 0
 pub const DEST_EDITOR: i32 = 1
@@ -30,12 +28,22 @@ pub const DEST_SAVE_OPEN_FOLDER: i32 = 6
 pub const DEST_OCR_CLIPBOARD: i32 = 7
 pub const DEST_PIN_TO_SCREEN: i32 = 8
 
+pub const CUR_ARROW: i32 = 0
+pub const CUR_CROSS: i32 = 1
+pub const CUR_HAND: i32 = 2
+pub const CUR_MOVE: i32 = 3
+pub const CUR_IBEAM: i32 = 4
+
 pub shareable extern service RedshotSys {
     fn init_dpi_awareness() = "rs_init_dpi_awareness"
+    fn sleep_ms(ms: u32) = "rs_sleep_ms"
     fn capture_region_interactive(include_cursor: i32, mut out_rect: [i32]) -> u64 = "rs_capture_region_interactive"
+    fn select_region_rect(mut out_rect: [i32]) -> i32 = "rs_select_region_rect"
     fn capture_active_window(include_cursor: i32, mut out_rect: [i32]) -> u64 = "rs_capture_active_window"
     fn capture_fullscreen(include_cursor: i32, mut out_rect: [i32]) -> u64 = "rs_capture_fullscreen"
     fn capture_rect(x: i32, y: i32, w: i32, h: i32, include_cursor: i32) -> u64 = "rs_capture_rect"
+    fn find_window_rect(query: [u8], mut out_rect: [i32], mut out_title: [u8]) -> i32 = "rs_find_window_rect"
+    fn list_windows(mut out_buf: [u8]) -> i32 = "rs_list_windows"
     fn cap_get_dims(handle: u64, mut out_wh: [u32]) -> i32 = "rs_cap_get_dims"
     fn cap_get_title(handle: u64, mut out_buf: [u8]) -> i32 = "rs_cap_get_title"
     fn cap_copy_rgba(handle: u64, mut out_buf: [u8]) -> u64 = "rs_cap_copy_rgba"
@@ -45,16 +53,23 @@ pub shareable extern service RedshotSys {
 
     fn clipboard_set_dib_and_png(dib: [u8], png: [u8]) -> i32 = "rs_clipboard_set_dib_and_png"
     fn clipboard_set_text(utf8: [u8]) -> i32 = "rs_clipboard_set_text"
+    fn clipboard_get_text(mut out_utf8: [u8]) -> i32 = "rs_clipboard_get_text"
+    fn clipboard_get_image_handle() -> u64 = "rs_clipboard_get_image_handle"
     fn dialog_save_as(default_dir: [u8], default_name: [u8], mut out_path: [u8]) -> i32 = "rs_dialog_save_as"
+    fn dialog_open_image(default_dir: [u8], mut out_path: [u8]) -> i32 = "rs_dialog_open_image"
+    fn dialog_pick_folder(default_dir: [u8], mut out_path: [u8]) -> i32 = "rs_dialog_pick_folder"
 
     fn ocr_extract_rgba(w: u32, h: u32, rgba: [u8], mut out_utf8: [u8]) -> i32 = "rs_ocr_extract_rgba"
     fn pin_spawn_rgba(w: u32, h: u32, rgba: [u8]) -> i32 = "rs_pin_spawn_rgba"
     fn pin_close_all() = "rs_pin_close_all"
 
+    fn os_attach_console() = "rs_os_attach_console"
+    fn os_signal_existing_quit() = "rs_os_signal_existing_quit"
     fn os_single_instance_acquire(mutex_name: [u8], win_title: [u8]) -> i32 = "rs_os_single_instance_acquire"
     fn os_single_instance_release() = "rs_os_single_instance_release"
     fn os_tray_start() -> i32 = "rs_os_tray_start"
     fn os_tray_stop() = "rs_os_tray_stop"
+    fn os_set_tray_post_action(action_id: i32) = "rs_os_set_tray_post_action"
     fn os_wait_command(mut out_arg: [i32], timeout_ms: u32) -> i32 = "rs_os_wait_command"
     fn os_poll_command(mut out_arg: [i32]) -> i32 = "rs_os_poll_command"
     fn os_tray_notify(title: [u8], body: [u8]) = "rs_os_tray_notify"
@@ -66,15 +81,26 @@ pub shareable extern service RedshotSys {
     fn os_open_folder(path: [u8]) = "rs_os_open_folder"
     fn os_set_autostart(enabled: i32) = "rs_os_set_autostart"
     fn os_play_shutter() = "rs_os_play_shutter"
+    fn os_chmod_exec(path: [u8]) -> i32 = "rs_os_chmod_exec"
 
     fn win_open(x: i32, y: i32, w: i32, h: i32, maximized: i32, hidden_smoke: i32, title: [u8]) -> i32 = "rs_win_open"
     fn win_close() = "rs_win_close"
     fn win_is_open() -> i32 = "rs_win_is_open"
     fn win_get_size(mut out_wh: [i32]) -> i32 = "rs_win_get_size"
     fn win_get_placement(mut out_vals: [i32]) -> i32 = "rs_win_get_placement"
-    fn win_gpu_name(mut out_buf: [u8]) -> i32 = "rs_win_gpu_name"
+    fn win_get_dpi() -> i32 = "rs_win_get_dpi"
+    fn win_set_cursor(kind: i32) = "rs_win_set_cursor"
+    fn win_take_drop_path(mut out_buf: [u8]) -> i32 = "rs_win_take_drop_path"
     fn win_present_bgra(w: u32, h: u32, bgra: [u8]) -> i32 = "rs_win_present_bgra"
     fn win_wait_event(mut out_args: [i32]) -> i32 = "rs_win_wait_event"
+
+    fn video_start(x: i32, y: i32, w: i32, h: i32, fps: i32, include_cursor: i32, out_path: [u8]) -> i32 = "rs_video_start"
+    fn video_stop(mut out_stats: [u32]) -> i32 = "rs_video_stop"
+    fn video_is_recording() -> i32 = "rs_video_is_recording"
+    fn video_elapsed_ms() -> u32 = "rs_video_elapsed_ms"
+    fn video_set_worker_mode(enabled: i32) = "rs_video_set_worker_mode"
+    fn video_set_show_hud(show_hud: i32) = "rs_video_set_show_hud"
+    fn video_run_worker(shm_name: [u8]) -> i32 = "rs_video_run_worker"
 }
 
 pub struct WindowOpenOptions {
@@ -93,6 +119,11 @@ pub struct CaptureResult {
     pub rgba: Vec<u8>
     pub rect: redshot_core.RectI
     pub title: str
+}
+
+pub struct WindowEntry {
+    pub title: str
+    pub rect: redshot_core.RectI
 }
 
 priv fn decode_utf8_prefix(buf: [u8], n: i32) -> str {
@@ -175,7 +206,6 @@ priv fn is_wayland() -> bool needs { std.sys.Env } {
 }
 
 priv fn parse_slurp_rect(geom: str) -> redshot_core.RectI {
-    // Format: "X,Y WxH"
     let parts: Vec<str> = geom.trim().split(" ")
     if parts.len() < 2u64 {
         return redshot_core.RectI { x: 0, y: 0, w: 0, h: 0 }
@@ -208,6 +238,38 @@ priv fn capture_wayland_grim(geom_opt: Option<str>, rect: redshot_core.RectI, ti
     .Some(CaptureResult { w: w, h: h, rgba: move rgba, rect: final_r, title: title.clone() })
 }
 
+@derive(std.Json)
+priv struct HyprActiveWin {
+    pub at: Vec<i32>
+    pub size: Vec<i32>
+    pub title: str = "Window"
+}
+
+priv fn capture_wayland_active_window() -> Option<CaptureResult> needs { std.sys.Process } {
+    // Try Hyprland active window bounds via `hyprctl activewindow -j`
+    let h_args: Vec<str> = ["activewindow", "-j"]
+    if run_cmd_stdout("hyprctl", h_args.view_of()) is .Some(raw) {
+        let txt: str = std.text.from_utf8_lossy(raw.view_of())
+        let win_opt: Option<HyprActiveWin> = try {
+            .Some(std.json.decode<HyprActiveWin>(txt)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if win_opt is .Some(w) && w.at.len() >= 2u64 && w.size.len() >= 2u64 {
+            let ax: i32 = w.at[0u64]
+            let ay: i32 = w.at[1u64]
+            let aw: i32 = w.size[0u64]
+            let ah: i32 = w.size[1u64]
+            if aw > 8 && ah > 8 {
+                let g: str = "${ax},${ay} ${aw}x${ah}"
+                let r: redshot_core.RectI = redshot_core.RectI { x: ax, y: ay, w: aw, h: ah }
+                return capture_wayland_grim(.Some(g), r, w.title)
+            }
+        }
+    }
+    capture_wayland_grim(.None, redshot_core.RectI { x: 0, y: 0, w: 0, h: 0 }, "Window")
+}
+
 priv fn make_headless_gradient(w: u32, h: u32) -> CaptureResult {
     let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
     let y: u32 = 0u32
@@ -236,6 +298,10 @@ priv fn make_headless_gradient(w: u32, h: u32) -> CaptureResult {
 // ============================================================================
 
 pub fn init_dpi() needs { RedshotSys } { RedshotSys.init_dpi_awareness() }
+pub fn sleep_ms(ms: u32) needs { RedshotSys } { RedshotSys.sleep_ms(ms) }
+pub fn attach_console() needs { RedshotSys } { RedshotSys.os_attach_console() }
+pub fn signal_existing_quit() needs { RedshotSys } { RedshotSys.os_signal_existing_quit() }
+pub fn set_tray_post_action(action_id: i32) needs { RedshotSys } { RedshotSys.os_set_tray_post_action(action_id) }
 
 pub fn capture_region(include_cursor: bool) -> Option<CaptureResult> needs { RedshotSys, std.sys.Env, std.sys.Process } {
     if std.os.target() is .Linux && is_wayland() {
@@ -255,7 +321,12 @@ pub fn capture_region(include_cursor: bool) -> Option<CaptureResult> needs { Red
     consume_capture(h, redshot_core.RectI { x: r[0u64], y: r[1u64], w: r[2u64], h: r[3u64] })
 }
 
-pub fn capture_window(include_cursor: bool) -> Option<CaptureResult> needs { RedshotSys } {
+pub fn capture_window(include_cursor: bool) -> Option<CaptureResult> needs { RedshotSys, std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Linux && is_wayland() {
+        if capture_wayland_active_window() is .Some(cap) {
+            return .Some(move cap)
+        }
+    }
     let r: Vec<i32> = Vec.filled(4u64, 0i32)
     let h: u64 = RedshotSys.capture_active_window(if include_cursor { 1 } else { 0 }, mut r.items.slice_mut(0u64, 4u64))
     consume_capture(h, redshot_core.RectI { x: r[0u64], y: r[1u64], w: r[2u64], h: r[3u64] })
@@ -289,6 +360,103 @@ pub fn capture_rect(rect: redshot_core.RectI, include_cursor: bool) -> Option<Ca
     consume_capture(h, rect)
 }
 
+pub fn find_window(query: str) -> Option<WindowEntry> needs { RedshotSys } {
+    if query.is_empty() { return .None }
+    let qb: Vec<u8> = std.bytes.of_str(query)
+    let r: Vec<i32> = Vec.filled(4u64, 0i32)
+    let tbuf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n: i32 = RedshotSys.find_window_rect(qb.view_of(), mut r.items.slice_mut(0u64, 4u64), mut tbuf.items.slice_mut(0u64, 512u64))
+    if n <= 0 || r[2u64] < 4 || r[3u64] < 4 {
+        return .None
+    }
+    let title: str = decode_utf8_prefix(tbuf.view_of(), n)
+    .Some(WindowEntry {
+        title: title,
+        rect: redshot_core.RectI { x: r[0u64], y: r[1u64], w: r[2u64], h: r[3u64] },
+    })
+}
+
+pub fn list_windows() -> Vec<WindowEntry> needs { RedshotSys } {
+    let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let n: i32 = RedshotSys.list_windows(mut buf.items.slice_mut(0u64, 65536u64))
+    let raw: str = decode_utf8_prefix(buf.view_of(), n)
+    let out: Vec<WindowEntry> = []
+    for line in raw.lines() {
+        if line.is_empty() { continue }
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() < 2u64 { continue }
+        if redshot_core.parse_rect_spec(parts[0u64]) is .Some(rect) {
+            out.push(WindowEntry { title: parts[1u64].clone(), rect: rect })
+        }
+    }
+    out
+}
+
+/// Interactive region picker returning only screen coordinates (for video capture).
+pub fn select_region_rect() -> Option<redshot_core.RectI> needs { RedshotSys, std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Linux && is_wayland() {
+        let slurp_args: Vec<str> = ["-c", "#f5163aff", "-b", "#0a0a0e80"]
+        if run_cmd_stdout("slurp", slurp_args.view_of()) is .Some(raw) {
+            let geom: str = std.text.from_utf8_lossy(raw.view_of()).trim()
+            if !geom.is_empty() {
+                let r: redshot_core.RectI = parse_slurp_rect(geom)
+                if r.w >= 16 && r.h >= 16 {
+                    return .Some(r)
+                }
+            }
+        }
+        return .None
+    }
+    let r: Vec<i32> = Vec.filled(4u64, 0i32)
+    if RedshotSys.select_region_rect(mut r.items.slice_mut(0u64, 4u64)) == 0 {
+        return .None
+    }
+    let rect: redshot_core.RectI = redshot_core.RectI { x: r[0u64], y: r[1u64], w: r[2u64], h: r[3u64] }
+    if rect.w >= 16 && rect.h >= 16 { .Some(rect) } else { .None }
+}
+
+pub fn video_start(rect: redshot_core.RectI, fps: u32, include_cursor: bool, out_path: str) -> bool needs { RedshotSys } {
+    let pb: Vec<u8> = std.bytes.of_str(out_path)
+    RedshotSys.video_start(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        fps.to_i32(),
+        if include_cursor { 1 } else { 0 },
+        pb.view_of(),
+    ) != 0
+}
+
+pub fn video_stop() -> Option<(u32, u32)> needs { RedshotSys } {
+    let st: Vec<u32> = Vec.filled(2u64, 0u32)
+    if RedshotSys.video_stop(mut st.items.slice_mut(0u64, 2u64)) == 0 {
+        return .None
+    }
+    .Some((st[0u64], st[1u64]))
+}
+
+pub fn video_is_recording() -> bool needs { RedshotSys } {
+    RedshotSys.video_is_recording() != 0
+}
+
+pub fn video_elapsed_ms() -> u32 needs { RedshotSys } {
+    RedshotSys.video_elapsed_ms()
+}
+
+pub fn video_set_worker_mode(enabled: bool) needs { RedshotSys } {
+    RedshotSys.video_set_worker_mode(if enabled { 1 } else { 0 })
+}
+
+pub fn video_set_show_hud(show_hud: bool) needs { RedshotSys } {
+    RedshotSys.video_set_show_hud(if show_hud { 1 } else { 0 })
+}
+
+pub fn video_run_worker(shm_name: str) -> bool needs { RedshotSys } {
+    let sb: Vec<u8> = std.bytes.of_str(shm_name)
+    RedshotSys.video_run_worker(sb.view_of()) != 0
+}
+
 pub fn show_post_capture_menu(w: u32, h: u32) -> i32 needs { RedshotSys } {
     if std.os.target() is .Linux {
         return DEST_EDITOR
@@ -302,12 +470,33 @@ pub fn bench_region_overlay() -> (f64, f64, f64) needs { RedshotSys } {
     (out[0u64], out[1u64], out[2u64])
 }
 
-/// 100% Pure-Blood image save (PNG, JPEG, BMP via `image` package + `std.sys.Fs`) on Windows & Linux!
 pub fn save_image(path: str, fmt: redshot_core.ImageFormat, jpeg_quality: u32, w: u32, h: u32, rgba: [u8]) -> bool needs { std.sys.Fs } {
     redshot_core.save_image_file(path, fmt, jpeg_quality, w, h, rgba)
 }
 
-/// Copies RGBA8 to the OS clipboard (Windows: Blood-encoded CF_DIB + PNG; Linux: Blood-encoded PNG -> wl-copy/xclip).
+pub fn load_image_file(path: str) -> Option<CaptureResult> needs { std.sys.Fs } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let .Some((w, h, rgba)) = redshot_core.decode_image_to_rgba(raw.view_of()) else {
+        return .None
+    }
+    let title: str = try {
+        std.path.file_name(path)?
+    } catch {
+        std.NotFound { .. } => "Image",
+    }
+    .Some(CaptureResult {
+        w: w,
+        h: h,
+        rgba: move rgba,
+        rect: redshot_core.RectI { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() },
+        title: title,
+    })
+}
+
 pub fn copy_image_to_clipboard(w: u32, h: u32, rgba: [u8]) -> bool needs { RedshotSys, std.sys.Env, std.sys.Process } {
     let png_opt: Option<Vec<u8>> = redshot_core.encode_png_bytes(w, h, rgba)
     if std.os.target() is .Windows {
@@ -324,6 +513,29 @@ pub fn copy_image_to_clipboard(w: u32, h: u32, rgba: [u8]) -> bool needs { Redsh
     }
     let xc_args: Vec<str> = ["-selection", "clipboard", "-t", "image/png"]
     pipe_stdin_to_cmd("xclip", xc_args.view_of(), png.view_of())
+}
+
+pub fn paste_image_from_clipboard() -> Option<CaptureResult> needs { RedshotSys, std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let h: u64 = RedshotSys.clipboard_get_image_handle()
+        return consume_capture(h, redshot_core.RectI { x: 0, y: 0, w: 0, h: 0 })
+    }
+    let raw_opt: Option<Vec<u8>> = if is_wayland() {
+        let wl_args: Vec<str> = ["--type", "image/png"]
+        run_cmd_stdout("wl-paste", wl_args.view_of())
+    } else {
+        let xc_args: Vec<str> = ["-selection", "clipboard", "-t", "image/png", "-o"]
+        run_cmd_stdout("xclip", xc_args.view_of())
+    }
+    let .Some(raw) = move raw_opt else { return .None }
+    let .Some((w, h, rgba)) = redshot_core.decode_image_to_rgba(raw.view_of()) else { return .None }
+    .Some(CaptureResult {
+        w: w,
+        h: h,
+        rgba: move rgba,
+        rect: redshot_core.RectI { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() },
+        title: "Clipboard",
+    })
 }
 
 pub fn copy_text_to_clipboard(text: str) -> bool needs { RedshotSys, std.sys.Env, std.sys.Process } {
@@ -345,13 +557,46 @@ pub fn copy_text_to_clipboard(text: str) -> bool needs { RedshotSys, std.sys.Env
     pipe_stdin_to_cmd("xsel", xs_args.view_of(), tb.view_of())
 }
 
-pub fn ocr_extract_text(w: u32, h: u32, rgba: [u8]) -> str needs { RedshotSys, std.sys.Fs, std.sys.Process } {
+pub fn paste_text_from_clipboard() -> Option<str> needs { RedshotSys, std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+        let n: i32 = RedshotSys.clipboard_get_text(mut buf.items.slice_mut(0u64, 4096u64))
+        let s: str = decode_utf8_prefix(buf.view_of(), n)
+        return if s.is_empty() { .None } else { .Some(s) }
+    }
+    let raw_opt: Option<Vec<u8>> = if is_wayland() {
+        let wl_args: Vec<str> = ["--no-newline"]
+        run_cmd_stdout("wl-paste", wl_args.view_of())
+    } else {
+        let xc_args: Vec<str> = ["-selection", "clipboard", "-o"]
+        run_cmd_stdout("xclip", xc_args.view_of())
+    }
+    let .Some(raw) = move raw_opt else { return .None }
+    let s: str = std.text.from_utf8_lossy(raw.view_of())
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn private_linux_temp_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) {
+        return "${rt}/redshot"
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return "${home}/.cache/redshot"
+    }
+    "/tmp"
+}
+
+pub fn ocr_extract_text(w: u32, h: u32, rgba: [u8]) -> str needs { RedshotSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.os.target() is .Windows {
         let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
         let n: i32 = RedshotSys.ocr_extract_rgba(w, h, rgba, mut buf.items.slice_mut(0u64, 65536u64))
         return decode_utf8_prefix(buf.view_of(), n)
     }
-    let tmp_path: str = "/tmp/redshot-ocr.png"
+    // Use private per-user runtime/cache dir + unique timestamp filename (never predictable /tmp/redshot-ocr.png!)
+    let tdir: str = private_linux_temp_dir()
+    let _: bool = try { std.sys.Fs.make_dir_all(tdir)?; true } catch { std.sys.IoError { .. } => false }
+    let fname: str = redshot_core.format_capture_filename_now("ocr_${w}x${h}", "png")
+    let tmp_path: str = redshot_core.join_path(tdir, fname)
     if !redshot_core.save_image_file(tmp_path, .Png, 95u32, w, h, rgba) {
         return ""
     }
@@ -371,8 +616,8 @@ pub fn save_as_dialog(default_dir: str, default_name: str) -> Option<str> needs 
     if std.os.target() is .Windows {
         let db: Vec<u8> = std.bytes.of_str(default_dir)
         let nb: Vec<u8> = std.bytes.of_str(default_name)
-        let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
-        let n: i32 = RedshotSys.dialog_save_as(db.view_of(), nb.view_of(), mut buf.items.slice_mut(0u64, 1024u64))
+        let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+        let n: i32 = RedshotSys.dialog_save_as(db.view_of(), nb.view_of(), mut buf.items.slice_mut(0u64, 2048u64))
         if n <= 0 { return .None }
         let s: str = decode_utf8_prefix(buf.view_of(), n)
         return if s.is_empty() { .None } else { .Some(s) }
@@ -391,7 +636,50 @@ pub fn save_as_dialog(default_dir: str, default_name: str) -> Option<str> needs 
     if path.is_empty() { .None } else { .Some(path) }
 }
 
-/// 100% Pure-Blood config base dir on both Windows (`LOCALAPPDATA`) and Linux (`XDG_CONFIG_HOME` / `$HOME/.config`).
+pub fn open_image_dialog(default_dir: str) -> Option<str> needs { RedshotSys, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let db: Vec<u8> = std.bytes.of_str(default_dir)
+        let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+        let n: i32 = RedshotSys.dialog_open_image(db.view_of(), mut buf.items.slice_mut(0u64, 2048u64))
+        if n <= 0 { return .None }
+        let s: str = decode_utf8_prefix(buf.view_of(), n)
+        return if s.is_empty() { .None } else { .Some(s) }
+    }
+    let z_args: Vec<str> = ["--file-selection", "--file-filter=Images | *.png *.jpg *.jpeg *.bmp"]
+    let out_opt: Option<Vec<u8>> = run_cmd_stdout("zenity", z_args.view_of())
+    let raw_opt: Option<Vec<u8>> = if out_opt is .Some(b) {
+        .Some(move b)
+    } else {
+        let k_args: Vec<str> = ["--getopenfilename", default_dir.clone(), "*.png *.jpg *.jpeg *.bmp"]
+        run_cmd_stdout("kdialog", k_args.view_of())
+    }
+    let .Some(raw) = move raw_opt else { return .None }
+    let path: str = std.text.from_utf8_lossy(raw.view_of()).trim()
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+pub fn pick_folder_dialog(default_dir: str) -> Option<str> needs { RedshotSys, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let db: Vec<u8> = std.bytes.of_str(default_dir)
+        let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+        let n: i32 = RedshotSys.dialog_pick_folder(db.view_of(), mut buf.items.slice_mut(0u64, 2048u64))
+        if n <= 0 { return .None }
+        let s: str = decode_utf8_prefix(buf.view_of(), n)
+        return if s.is_empty() { .None } else { .Some(s) }
+    }
+    let z_args: Vec<str> = ["--file-selection", "--directory", "--filename", default_dir.clone()]
+    let out_opt: Option<Vec<u8>> = run_cmd_stdout("zenity", z_args.view_of())
+    let raw_opt: Option<Vec<u8>> = if out_opt is .Some(b) {
+        .Some(move b)
+    } else {
+        let k_args: Vec<str> = ["--getexistingdirectory", default_dir.clone()]
+        run_cmd_stdout("kdialog", k_args.view_of())
+    }
+    let .Some(raw) = move raw_opt else { return .None }
+    let path: str = std.text.from_utf8_lossy(raw.view_of()).trim()
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
 pub fn local_appdata() -> str needs { std.sys.Env } {
     if std.os.target() is .Windows {
         return std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
@@ -493,7 +781,7 @@ pub fn poll_command() -> (i32, i32) needs { RedshotSys } {
     (cmd, arg[0u64])
 }
 
-// Thin native window + Vulkan 1.3 presenter wrappers
+// Thin native window wrappers (zero Vulkan!)
 pub fn win_open(opts: WindowOpenOptions) -> bool needs { RedshotSys } {
     let tb: Vec<u8> = std.bytes.of_str(opts.title)
     RedshotSys.win_open(
@@ -508,6 +796,16 @@ pub fn win_open(opts: WindowOpenOptions) -> bool needs { RedshotSys } {
 }
 pub fn win_close() needs { RedshotSys } { RedshotSys.win_close() }
 pub fn win_is_open() -> bool needs { RedshotSys } { RedshotSys.win_is_open() != 0 }
+pub fn win_get_dpi() -> i32 needs { RedshotSys } { RedshotSys.win_get_dpi() }
+pub fn win_set_cursor(kind: i32) needs { RedshotSys } { RedshotSys.win_set_cursor(kind) }
+
+pub fn win_take_drop_path() -> Option<str> needs { RedshotSys } {
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n: i32 = RedshotSys.win_take_drop_path(mut buf.items.slice_mut(0u64, 2048u64))
+    if n <= 0 { return .None }
+    let s: str = decode_utf8_prefix(buf.view_of(), n)
+    if s.is_empty() { .None } else { .Some(s) }
+}
 
 pub fn win_get_size() -> Option<(i32, i32)> needs { RedshotSys } {
     let v: Vec<i32> = Vec.filled(2u64, 0i32)
@@ -521,20 +819,14 @@ pub fn win_get_placement() -> Option<(i32, i32, i32, i32, bool)> needs { Redshot
     .Some((v[0u64], v[1u64], v[2u64], v[3u64], v[4u64] != 0))
 }
 
-pub fn win_gpu_name() -> str needs { RedshotSys } {
-    let buf: Vec<u8> = Vec.filled(256u64, 0u8)
-    let n: i32 = RedshotSys.win_gpu_name(mut buf.items.slice_mut(0u64, 256u64))
-    decode_utf8_prefix(buf.view_of(), n)
-}
-
 pub fn win_present_bgra(w: u32, h: u32, bgra: [u8]) -> bool needs { RedshotSys } {
     RedshotSys.win_present_bgra(w, h, bgra) != 0
 }
 
-pub fn win_wait_event() -> (i32, i32, i32) needs { RedshotSys } {
+pub fn win_wait_event() -> (i32, i32, i32, i32, i32) needs { RedshotSys } {
     let a: Vec<i32> = Vec.filled(4u64, 0i32)
     let ev: i32 = RedshotSys.win_wait_event(mut a.items.slice_mut(0u64, 4u64))
-    (ev, a[0u64], a[1u64])
+    (ev, a[0u64], a[1u64], a[2u64], a[3u64])
 }
 
 // ============================================================================
@@ -548,7 +840,7 @@ pub enum UpdateOutcome {
     Failed(str)
 }
 
-/// Shows a native Yes/No confirmation prompt (Win32 MessageBoxW on Windows; zenity/kdialog on Linux).
+/// Shows a Yes/No confirmation prompt (Win32 MessageBoxW on Windows; zenity/kdialog or TTY prompt on Linux).
 pub fn confirm_dialog(title: str, body: str) -> bool needs { RedshotSys, std.sys.Process } {
     if std.os.target() is .Windows {
         let tb: Vec<u8> = std.bytes.of_str(title)
@@ -560,13 +852,18 @@ pub fn confirm_dialog(title: str, body: str) -> bool needs { RedshotSys, std.sys
         return true
     }
     let k_args: Vec<str> = ["--title", title.clone(), "--yesno", body.clone()]
-    run_cmd_stdout("kdialog", k_args.view_of()) is .Some(_)
+    if run_cmd_stdout("kdialog", k_args.view_of()) is .Some(_) {
+        return true
+    }
+    // Terminal fallback when neither zenity nor kdialog is installed
+    let sh_args: Vec<str> = ["-c", "printf '%s [y/N]: ' \"$$1\" >/dev/tty 2>/dev/null && read -r ans </dev/tty && case \"$$ans\" in [yY]|[yY][eE][sS]) exit 0 ;; *) exit 1 ;; esac", "_", body.clone()]
+    run_cmd_stdout("sh", sh_args.view_of()) is .Some(_)
 }
 
 pub fn self_exe_path() -> Option<str> needs { RedshotSys, std.sys.Fs } {
     if std.os.target() is .Windows {
-        let buf: Vec<u8> = Vec.filled(1024u64, 0u8)
-        let n: i32 = RedshotSys.os_self_exe(mut buf.items.slice_mut(0u64, 1024u64))
+        let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+        let n: i32 = RedshotSys.os_self_exe(mut buf.items.slice_mut(0u64, 2048u64))
         let s: str = decode_utf8_prefix(buf.view_of(), n)
         return if s.is_empty() { .None } else { .Some(s) }
     }
@@ -578,7 +875,6 @@ pub fn self_exe_path() -> Option<str> needs { RedshotSys, std.sys.Fs } {
     }
 }
 
-/// Removes leftover `<exe>.old` binary from a previous Windows in-place self-update.
 pub fn cleanup_old_update_binary() needs { RedshotSys, std.sys.Fs } {
     let .Some(exe) = self_exe_path() else { return }
     let old_path: str = "${exe}.old"
@@ -604,7 +900,7 @@ pub fn check_latest_release_tag() -> Option<str> needs { std.sys.Process } {
     redshot_core.parse_release_tag(json_bytes.view_of())
 }
 
-/// Downloads, SHA-256 verifies, atomically swaps, and relaunches the given release tag.
+/// Downloads, SHA-256 verifies, atomically swaps (avoiding Linux ETXTBSY!), and relaunches cleanly.
 pub fn install_release_update(tag: str, relaunch_tray: bool) -> UpdateOutcome needs {
     RedshotSys,
     std.sys.Fs,
@@ -621,7 +917,6 @@ pub fn install_release_update(tag: str, relaunch_tray: bool) -> UpdateOutcome ne
         return .Failed("Downloaded ${asset} failed executable validation")
     }
 
-    // Verify SHA-256 against SHA256SUMS.txt (fail-closed)
     let .Some(sums_bytes) = curl_get_bytes("${base}/SHA256SUMS.txt") else {
         return .Failed("Could not download SHA256SUMS.txt for ${tag}")
     }
@@ -636,6 +931,9 @@ pub fn install_release_update(tag: str, relaunch_tray: bool) -> UpdateOutcome ne
     let .Some(exe) = self_exe_path() else {
         return .Failed("Could not determine current executable path")
     }
+
+    // Stop any running background tray daemon cleanly so the relaunched binary acquires the lock!
+    signal_existing_quit()
 
     if is_win {
         let old_path: str = "${exe}.old"
@@ -660,18 +958,31 @@ pub fn install_release_update(tag: str, relaunch_tray: bool) -> UpdateOutcome ne
             return .Failed("Failed writing updated binary to ${exe}")
         }
     } else {
+        // Atomic Linux self-replace: write to <exe>.new, chmod 0755, rename over <exe> (no ETXTBSY!)
+        let new_path: str = "${exe}.new"
         let wrote: bool = try {
-            std.sys.Fs.write(exe, bin_bytes)?
+            std.sys.Fs.write(new_path, bin_bytes)?
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
         if !wrote {
-            return .Failed("Failed writing updated binary to ${exe}")
+            return .Failed("Failed writing staged binary to ${new_path}")
+        }
+        let np_bytes: Vec<u8> = std.bytes.of_str(new_path)
+        let _ = RedshotSys.os_chmod_exec(np_bytes.view_of())
+        let swapped: bool = try {
+            std.sys.Fs.rename(new_path, exe)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !swapped {
+            let _: bool = try { std.sys.Fs.remove(new_path)?; true } catch { std.sys.IoError { .. } => false }
+            return .Failed("Failed atomically replacing ${exe}")
         }
     }
 
-    // Release single-instance lock before launching the updated binary
     single_instance_release()
 
     let relaunch: std.sys.Command = std.sys.command(exe)
@@ -694,7 +1005,6 @@ pub fn install_release_update(tag: str, relaunch_tray: bool) -> UpdateOutcome ne
     .Updated(tag.clone())
 }
 
-/// Checks for updates, prompts the user for Yes/No confirmation, and only installs if confirmed.
 pub fn check_and_prompt_update(current_ver: str, relaunch_tray: bool) -> UpdateOutcome needs {
     RedshotSys,
     std.sys.Fs,

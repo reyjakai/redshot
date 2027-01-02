@@ -1,11 +1,13 @@
 namespace redshot_core
 
 // ============================================================================
-// Pure-Blood Unified Vulkan Editor UI Engine (Obsidian & Crimson)
-// Replaces 1,816 lines of duplicated Windows + Linux C editor UI code!
-// Renders directly into a BGRA8 framebuffer presented via Vulkan 1.3/1.4,
-// handles layout, hit-testing, canvas scaling, drag previews, text editing,
-// Settings modal, and keyboard shortcuts in 100% unit-testable pure Blood.
+// Pure-Blood Unified Editor UI Engine (Obsidian & Crimson, Software Presenter)
+// - PerMonitorV2 DPI scaling (100%..250%)
+// - Responsive non-overlapping toolbar & modal backdrop click-blocking
+// - Select/Move/Resize/Delete vector annotation handles + Shift-constrain
+// - Mouse-wheel zoom, Middle-drag / Space-drag pan, and scrollbars
+// - Accurate live drag previews (Arrowhead, Highlighter tint, Text callout)
+// - Open Image (Ctrl+O), Paste Image (Ctrl+V), Capture Delay, JPEG Quality, Folder Picker
 // ============================================================================
 
 // Raw OS window events delivered by the thin native window host
@@ -20,10 +22,18 @@ pub const WIN_EV_KEY_DOWN: i32 = 7
 pub const WIN_EV_CHAR: i32 = 8
 pub const WIN_EV_ENTER_SIZEMOVE: i32 = 9
 pub const WIN_EV_EXIT_SIZEMOVE: i32 = 10
+pub const WIN_EV_MOUSE_WHEEL: i32 = 11
+pub const WIN_EV_DPI_CHANGED: i32 = 12
+pub const WIN_EV_DROP_FILE: i32 = 13
+pub const WIN_EV_KEY_UP: i32 = 14
 
 pub const MOD_CTRL: i32 = 1
 pub const MOD_SHIFT: i32 = 2
 pub const MOD_ALT: i32 = 4
+
+pub const BTN_LEFT: i32 = 1
+pub const BTN_MIDDLE: i32 = 2
+pub const BTN_RIGHT: i32 = 3
 
 // Internal button action codes
 priv const ACT_NONE: i32 = 0
@@ -57,6 +67,15 @@ priv const ACT_SET_FORMAT: i32 = 30
 priv const ACT_CLAIM_PRTSCN: i32 = 32
 priv const ACT_TOGGLE_AUTO_COPY: i32 = 33
 priv const ACT_CHECK_UPDATE: i32 = 34
+priv const ACT_OPEN_IMAGE: i32 = 35
+priv const ACT_PASTE_IMAGE: i32 = 36
+priv const ACT_SET_DELAY: i32 = 37
+priv const ACT_SET_QUALITY: i32 = 38
+priv const ACT_TOGGLE_MIN_TRAY: i32 = 39
+priv const ACT_PICK_FOLDER: i32 = 40
+priv const ACT_DELETE_SEL: i32 = 41
+priv const ACT_TOGGLE_RECORD: i32 = 42
+priv const ACT_SET_VIDEO_FPS: i32 = 43
 priv const ACT_TOGGLE_SETTINGS: i32 = -99
 priv const ACT_EDIT_TEXT: i32 = -98
 
@@ -68,16 +87,24 @@ pub enum EditorAction {
     CapRegion
     CapWindow
     CapFull
+    ToggleRecord
+    SetVideoFps(i32)
+    OpenImage
+    PasteImage
+    PasteText
+    DropFile
     Copy
     QuickSave
     SaveAs
     Undo
     Redo
     Clear
+    DeleteSelected
     Beautify
     Ocr
     Pin
     OpenFolder
+    PickSaveFolder
     SelectTool(i32)
     SelectColor(u32)
     SetStroke(i32)
@@ -90,11 +117,17 @@ pub enum EditorAction {
     ToggleSound
     ToggleAutostart
     ToggleAutoCopy
+    ToggleMinToTray
+    SetDelayMs(i32)
+    SetJpegQuality(i32)
     ClaimPrtscn
     CheckUpdate
     SetPostAction(i32)
     SetFormat(i32)
     TextChange(str)
+    SelectDown { x: i32, y: i32, tol: i32 }
+    SelectMove { dx: i32, dy: i32 }
+    SelectResize { nx: i32, ny: i32 }
     DragCommit { x0: i32, y0: i32, x1: i32, y1: i32, pts: Vec<Pt> }
 }
 
@@ -106,18 +139,27 @@ pub struct EditorViewModel {
     pub can_undo: bool
     pub can_redo: bool
     pub has_anns: bool
+    pub has_selection: bool
+    pub sel_bounds: Option<RectI>
+    pub sel_handles: Vec<Pt>
     pub zoom_fit: bool
     pub zoom_pct: i32
     pub post_act: i32
     pub fmt_id: i32
+    pub jpeg_quality: u32
+    pub delay_ms: u32
+    pub video_fps: u32
+    pub recording: bool
     pub inc_cur: bool
     pub play_snd: bool
     pub autostart: bool
     pub auto_copy: bool
+    pub min_to_tray: bool
     pub prtscn_ok: bool
+    pub dirty: bool
+    pub save_dir: str
     pub status_txt: str
     pub text_draft: str
-    pub gpu_name: str
 }
 
 @derive(Copy)
@@ -134,6 +176,8 @@ pub struct EditorUi {
     pub fonts: UiFonts
     pub win_w: i32
     pub win_h: i32
+    pub dpi: i32
+    pub dpi_scale: f32
     pub fb_bgra: Vec<u8>
 
     pub img_w: u32
@@ -152,15 +196,30 @@ pub struct EditorUi {
     pub disp_w: i32
     pub disp_h: i32
     pub img_scale: f32
+    pub pan_x: i32
+    pub pan_y: i32
 
     pub btns: Vec<HitBtn>
     pub hover_idx: i32
     pub show_settings: bool
+    pub modal_x0: i32
+    pub modal_y0: i32
+    pub modal_x1: i32
+    pub modal_y1: i32
     pub editing_text: bool
     pub text_draft: str
     pub in_size_move: bool
 
+    pub space_down: bool
+    pub panning: bool
+    pub pan_start_x: i32
+    pub pan_start_y: i32
+    pub pan_orig_x: i32
+    pub pan_orig_y: i32
+
     pub dragging: bool
+    pub drag_select_mode: bool
+    pub drag_select_handle: i32
     pub drag_x0: i32
     pub drag_y0: i32
     pub drag_x1: i32
@@ -174,6 +233,8 @@ pub fn EditorUi.new(move fonts: UiFonts, w: i32, h: i32) -> EditorUi {
         fonts: move fonts,
         win_w: std.num.max<i32>(64, w),
         win_h: std.num.max<i32>(64, h),
+        dpi: 96,
+        dpi_scale: 1.0f32,
         fb_bgra: [],
         img_w: 0u32,
         img_h: 0u32,
@@ -189,13 +250,27 @@ pub fn EditorUi.new(move fonts: UiFonts, w: i32, h: i32) -> EditorUi {
         disp_w: 0,
         disp_h: 0,
         img_scale: 1.0f32,
+        pan_x: 0,
+        pan_y: 0,
         btns: [],
         hover_idx: -1,
         show_settings: false,
+        modal_x0: 0,
+        modal_y0: 0,
+        modal_x1: 0,
+        modal_y1: 0,
         editing_text: false,
-        text_draft: "NOTE",
+        text_draft: "Note",
         in_size_move: false,
+        space_down: false,
+        panning: false,
+        pan_start_x: 0,
+        pan_start_y: 0,
+        pan_orig_x: 0,
+        pan_orig_y: 0,
         dragging: false,
+        drag_select_mode: false,
+        drag_select_handle: HIT_NONE,
         drag_x0: 0,
         drag_y0: 0,
         drag_x1: 0,
@@ -203,6 +278,34 @@ pub fn EditorUi.new(move fonts: UiFonts, w: i32, h: i32) -> EditorUi {
         freehand_pts: [],
         dirty: true,
     }
+}
+
+pub fn EditorUi.set_dpi(mut ui: EditorUi, dpi: i32) {
+    let clamped: i32 = std.num.clamp<i32>(dpi, 96, 240)
+    ui.dpi = clamped
+    ui.dpi_scale = clamped.to_f32() / 96.0f32
+    ui.dirty = true
+}
+
+pub fn EditorUi.reset_pan(mut ui: EditorUi) {
+    ui.pan_x = 0
+    ui.pan_y = 0
+}
+
+priv fn dpi_px(ds: f32, v: i32) -> i32 {
+    std.f32.round(v.to_f32() * ds).to_i32()
+}
+
+priv fn dpi_u(ds: f32, v: u32) -> u32 {
+    std.num.max<i32>(8, std.f32.round(v.to_f32() * ds).to_i32()).to_u32()
+}
+
+priv fn EditorUi.sc(ui: EditorUi, v: i32) -> i32 {
+    dpi_px(ui.dpi_scale, v)
+}
+
+priv fn EditorUi.sc_u(ui: EditorUi, v: u32) -> u32 {
+    dpi_u(ui.dpi_scale, v)
 }
 
 pub fn EditorUi.set_image(mut ui: EditorUi, w: u32, h: u32, rgba: [u8]) {
@@ -235,17 +338,6 @@ pub fn EditorUi.set_image(mut ui: EditorUi, w: u32, h: u32, rgba: [u8]) {
 // ============================================================================
 // Fast BGRA8 2D Primitives
 // ============================================================================
-
-priv fn set_px(mut fb: [u8], fw: i32, fh: i32, x: i32, y: i32, r: u8, g: u8, b: u8) {
-    if x < 0 || y < 0 || x >= fw || y >= fh {
-        return
-    }
-    let idx: u64 = (y.to_u64() * fw.to_u64() + x.to_u64()) * 4u64
-    fb[idx] = b
-    fb[idx + 1u64] = g
-    fb[idx + 2u64] = r
-    fb[idx + 3u64] = 255u8
-}
 
 priv fn blend_px(mut fb: [u8], fw: i32, fh: i32, x: i32, y: i32, r: u8, g: u8, b: u8, cov: f32) {
     if x < 0 || y < 0 || x >= fw || y >= fh || cov <= 0.002f32 {
@@ -290,12 +382,70 @@ priv fn fill_rect(mut fb: [u8], fw: i32, fh: i32, x: i32, y: i32, w: i32, h: i32
     }
 }
 
+priv fn fill_rect_alpha(mut fb: [u8], fw: i32, fh: i32, x: i32, y: i32, w: i32, h: i32, r: u8, g: u8, b: u8, alpha_num: u32) {
+    let x0: i32 = std.num.max<i32>(0, x)
+    let y0: i32 = std.num.max<i32>(0, y)
+    let x1: i32 = std.num.min<i32>(fw, x + w)
+    let y1: i32 = std.num.min<i32>(fh, y + h)
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    let a: u32 = std.num.min<u32>(255u32, alpha_num)
+    let inv: u32 = 255u32 - a
+    let py: i32 = y0
+    while py < y1 {
+        let mut_idx: u64 = (py.to_u64() * fw.to_u64() + x0.to_u64()) * 4u64
+        let px: i32 = x0
+        while px < x1 {
+            fb[mut_idx] = ((b.to_u32() * a + fb[mut_idx].to_u32() * inv) / 255u32).to_u8()
+            fb[mut_idx + 1u64] = ((g.to_u32() * a + fb[mut_idx + 1u64].to_u32() * inv) / 255u32).to_u8()
+            fb[mut_idx + 2u64] = ((r.to_u32() * a + fb[mut_idx + 2u64].to_u32() * inv) / 255u32).to_u8()
+            fb[mut_idx + 3u64] = 255u8
+            mut_idx += 4u64
+            px += 1
+        }
+        py += 1
+    }
+}
+
+priv fn dim_backdrop(mut fb: [u8], fw: i32, fh: i32) {
+    let total: u64 = fw.to_u64() * fh.to_u64() * 4u64
+    let i: u64 = 0u64
+    while i < total {
+        fb[i] = fb[i] >> 1u8
+        fb[i + 1u64] = fb[i + 1u64] >> 1u8
+        fb[i + 2u64] = fb[i + 2u64] >> 1u8
+        i += 4u64
+    }
+}
+
 priv fn stroke_rect(mut fb: [u8], fw: i32, fh: i32, x: i32, y: i32, w: i32, h: i32, t: i32, r: u8, g: u8, b: u8) {
     let th: i32 = std.num.max<i32>(1, t)
     fill_rect(mut fb, fw, fh, x, y, w, th, r, g, b)
     fill_rect(mut fb, fw, fh, x, y + h - th, w, th, r, g, b)
     fill_rect(mut fb, fw, fh, x, y, th, h, r, g, b)
     fill_rect(mut fb, fw, fh, x + w - th, y, th, h, r, g, b)
+}
+
+priv fn draw_dashed_rect(mut fb: [u8], fw: i32, fh: i32, x: i32, y: i32, w: i32, h: i32, r: u8, g: u8, b: u8) {
+    let x1: i32 = x + w
+    let y1: i32 = y + h
+    let px: i32 = x
+    while px <= x1 {
+        if ((px - x) / 6) % 2 == 0 {
+            fill_rect(mut fb, fw, fh, px, y, 2, 2, r, g, b)
+            fill_rect(mut fb, fw, fh, px, y1 - 1, 2, 2, r, g, b)
+        }
+        px += 2
+    }
+    let py: i32 = y
+    while py <= y1 {
+        if ((py - y) / 6) % 2 == 0 {
+            fill_rect(mut fb, fw, fh, x, py, 2, 2, r, g, b)
+            fill_rect(mut fb, fw, fh, x1 - 1, py, 2, 2, r, g, b)
+        }
+        py += 2
+    }
 }
 
 priv fn draw_round_box(
@@ -324,7 +474,6 @@ priv fn draw_round_box(
     while py < y1 {
         let in_mid_y: bool = py >= y + ri && py < y + h - ri
         if in_mid_y {
-            // Fast scanline path for the middle body of the rounded pill!
             if bw > 0 {
                 fill_rect(mut fb, fw, fh, x, py, bw, 1, bd_r, bd_g, bd_b)
                 fill_rect(mut fb, fw, fh, x + w - bw, py, bw, 1, bd_r, bd_g, bd_b)
@@ -443,6 +592,35 @@ priv fn draw_preview_line(mut fb: [u8], fw: i32, fh: i32, x0: i32, y0: i32, x1: 
     }
 }
 
+priv fn draw_preview_arrow(mut fb: [u8], fw: i32, fh: i32, x0: i32, y0: i32, x1: i32, y1: i32, thick: i32, r: u8, g: u8, b: u8) {
+    let dx: f32 = (x1 - x0).to_f32()
+    let dy: f32 = (y1 - y0).to_f32()
+    let dist: f32 = std.f32.sqrt(dx * dx + dy * dy)
+    if dist < 3.0f32 {
+        return
+    }
+    let ux: f32 = dx / dist
+    let uy: f32 = dy / dist
+    let px: f32 = -uy
+    let py: f32 = ux
+    let sw: f32 = std.num.max<f32>(2.0f32, thick.to_f32())
+    let head_len: f32 = std.num.min<f32>(dist * 0.45f32, sw * 4.0f32 + 10.0f32)
+    let head_hw: f32 = head_len * 0.52f32
+    let se_x: i32 = std.f32.round(x1.to_f32() - ux * head_len * 0.72f32).to_i32()
+    let se_y: i32 = std.f32.round(y1.to_f32() - uy * head_len * 0.72f32).to_i32()
+    draw_preview_line(mut fb, fw, fh, x0, y0, se_x, se_y, std.num.max<i32>(1, thick / 2), r, g, b)
+
+    let bx: f32 = x1.to_f32() - ux * head_len
+    let by: f32 = y1.to_f32() - uy * head_len
+    let lx: i32 = std.f32.round(bx + px * head_hw).to_i32()
+    let ly: i32 = std.f32.round(by + py * head_hw).to_i32()
+    let rx: i32 = std.f32.round(bx - px * head_hw).to_i32()
+    let ry: i32 = std.f32.round(by - py * head_hw).to_i32()
+    draw_preview_line(mut fb, fw, fh, x1, y1, lx, ly, std.num.max<i32>(1, thick / 2), r, g, b)
+    draw_preview_line(mut fb, fw, fh, x1, y1, rx, ry, std.num.max<i32>(1, thick / 2), r, g, b)
+    draw_preview_line(mut fb, fw, fh, lx, ly, rx, ry, std.num.max<i32>(1, thick / 2), r, g, b)
+}
+
 priv fn draw_preview_ellipse(mut fb: [u8], fw: i32, fh: i32, x0: i32, y0: i32, x1: i32, y1: i32, thick: i32, r: u8, g: u8, b: u8) {
     let lx: i32 = std.num.min<i32>(x0, x1)
     let rx: i32 = std.num.max<i32>(x0, x1)
@@ -515,7 +693,6 @@ priv fn EditorUi.ensure_scaled_cache(mut ui: EditorUi, dw: i32, dh: i32) {
             y += 1
         }
     } else {
-        // Bilinear sampling for crisp downscaled/upscaled screenshot preview
         let scale_x: f32 = sw.to_f32() / dw.to_f32()
         let scale_y: f32 = sh.to_f32() / dh.to_f32()
         let y: i32 = 0
@@ -560,7 +737,7 @@ priv fn EditorUi.ensure_scaled_cache(mut ui: EditorUi, dw: i32, dh: i32) {
 }
 
 // ============================================================================
-// Widget Helpers & Layout Render
+// Widget Helpers & DPI-Aware Responsive Layout Render
 // ============================================================================
 
 priv fn EditorUi.add_btn(mut ui: EditorUi, x: i32, y: i32, w: i32, h: i32, act: i32, arg0: i32) -> i32 {
@@ -598,9 +775,11 @@ priv fn EditorUi.draw_pill_btn(
     let fw: i32 = ui.win_w
     let fh: i32 = ui.win_h
     let total: u64 = ui.fb_bgra.len()
-    draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), fw, fh, x, y, w, h, 7, bg_r, bg_g, bg_b, bd_r, bd_g, bd_b, 1)
+    let rad: i32 = ui.sc(7)
+    let fpx: u32 = ui.sc_u(13u32)
+    draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), fw, fh, x, y, w, h, rad, bg_r, bg_g, bg_b, bd_r, bd_g, bd_b, 1)
     let fstyle: u32 = if primary || active { FONT_BOLD } else { FONT_UI }
-    ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), fw, fh, fstyle, 13u32, label, x, y, w, h, 1, fg_r, fg_g, fg_b)
+    ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), fw, fh, fstyle, fpx, label, x, y, w, h, 1, fg_r, fg_g, fg_b)
 }
 
 priv fn palette_u32() -> [u32; 10] {
@@ -614,7 +793,23 @@ priv fn unpack_rgb(c: u32) -> (u8, u8, u8) {
     (((c >> 24u32) & 255u32).to_u8(), ((c >> 16u32) & 255u32).to_u8(), ((c >> 8u32) & 255u32).to_u8())
 }
 
-/// Renders the entire Obsidian & Crimson Editor UI into `ui.fb_bgra` (BGRA8).
+priv fn tool_from_id_ui(id: i32) -> Tool {
+    if id == 1 { .Rectangle }
+    else if id == 2 { .FilledRect }
+    else if id == 3 { .Ellipse }
+    else if id == 4 { .Line }
+    else if id == 5 { .Highlight }
+    else if id == 6 { .Freehand }
+    else if id == 7 { .StepBadge }
+    else if id == 8 { .Blur }
+    else if id == 9 { .Pixelate }
+    else if id == 10 { .Text }
+    else if id == 11 { .Crop }
+    else if id == 12 { .Select }
+    else { .Arrow }
+}
+
+/// Renders the entire DPI-aware Obsidian & Crimson Editor UI into `ui.fb_bgra` (BGRA8).
 pub fn EditorUi.render(mut ui: EditorUi, vm: EditorViewModel) {
     let W: i32 = std.num.max<i32>(64, ui.win_w)
     let H: i32 = std.num.max<i32>(64, ui.win_h)
@@ -629,150 +824,227 @@ pub fn EditorUi.render(mut ui: EditorUi, vm: EditorViewModel) {
     }
     ui.btns.clear()
 
+    let ds: f32 = ui.dpi_scale
+    let top_h: i32 = dpi_px(ds, 50)
+    let props_h: i32 = dpi_px(ds, 42)
+    let props_y: i32 = top_h + 1
+    let stage_top: i32 = props_y + props_h + 1
+    let rail_w: i32 = dpi_px(ds, 70)
+    let status_h: i32 = dpi_px(ds, 28)
+    let btn_h: i32 = dpi_px(ds, 30)
+    let btn_y: i32 = (top_h - btn_h) / 2
+    let gap: i32 = dpi_px(ds, 6)
+
     // 1. Background stage
     fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, 0, W, H, 12u8, 12u8, 17u8)
 
-    // 2. Top Toolbar (height 50px)
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, 0, W, 50, 18u8, 18u8, 25u8)
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, 50, W, 1, 34u8, 34u8, 46u8)
+    // 2. Top Toolbar
+    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, 0, W, top_h, 18u8, 18u8, 25u8)
+    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, top_h, W, 1, 34u8, 34u8, 46u8)
 
-    // Crimson viewfinder brand badge
-    draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 14, 11, 28, 28, 7, 245u8, 22u8, 58u8, 245u8, 22u8, 58u8, 1)
-    draw_ring_aa(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 28.0f32, 25.0f32, 5.5f32, 1.1f32, 255u8, 255u8, 255u8)
-    ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, 17u32, "Redshot", 48, 0, 80, 50, 0, 248u8, 248u8, 252u8)
+    let bsz: i32 = dpi_px(ds, 28)
+    draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, dpi_px(ds, 14), (top_h - bsz) / 2, bsz, bsz, dpi_px(ds, 7), 245u8, 22u8, 58u8, 245u8, 22u8, 58u8, 1)
+    draw_ring_aa(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, (dpi_px(ds, 14) + bsz / 2).to_f32(), (top_h / 2).to_f32(), 5.5f32 * ds, 1.1f32 * ds, 255u8, 255u8, 255u8)
+    ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 17u32), "Redshot", dpi_px(ds, 48), 0, dpi_px(ds, 80), top_h, 0, 248u8, 248u8, 252u8)
 
-    let x: i32 = 132
-    ui.draw_pill_btn(x, 10, 68, 30, "Region", false, true, ACT_CAP_REGION, 0); x += 74
-    ui.draw_pill_btn(x, 10, 68, 30, "Window", false, false, ACT_CAP_WINDOW, 0); x += 74
-    ui.draw_pill_btn(x, 10, 48, 30, "Full", false, false, ACT_CAP_FULL, 0); x += 58
+    // Top-right utilities (laid out first so left toolbar stops strictly before colliding!)
+    let rx: i32 = W - dpi_px(ds, 12)
+    let tray_lbl: str = if vm.min_to_tray { "Tray" } else { "Close" }
+    let w_tray: i32 = dpi_px(ds, 48)
+    rx -= w_tray; ui.draw_pill_btn(rx, btn_y, w_tray, btn_h, tray_lbl, false, false, ACT_CLOSE, 0); rx -= dpi_px(ds, 5)
+    let w_set: i32 = dpi_px(ds, 66)
+    rx -= w_set; ui.draw_pill_btn(rx, btn_y, w_set, btn_h, "Settings", ui.show_settings, false, ACT_TOGGLE_SETTINGS, 0); rx -= dpi_px(ds, 5)
+    let w_fld: i32 = dpi_px(ds, 54)
+    rx -= w_fld; ui.draw_pill_btn(rx, btn_y, w_fld, btn_h, "Folder", false, false, ACT_OPEN_FOLDER, 0)
+    let left_limit: i32 = rx - dpi_px(ds, 8)
 
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, x, 14, 1, 22, 40u8, 40u8, 54u8); x += 10
+    let tgap: i32 = dpi_px(ds, 4)
+    let x: i32 = dpi_px(ds, 126)
+    let bw_reg: i32 = dpi_px(ds, 56)
+    if x + bw_reg <= left_limit { ui.draw_pill_btn(x, btn_y, bw_reg, btn_h, "Region", false, !vm.recording, ACT_CAP_REGION, 0); x += bw_reg + tgap }
+    let bw_win: i32 = dpi_px(ds, 58)
+    if x + bw_win <= left_limit { ui.draw_pill_btn(x, btn_y, bw_win, btn_h, "Window", false, false, ACT_CAP_WINDOW, 0); x += bw_win + tgap }
+    let bw_ful: i32 = dpi_px(ds, 38)
+    if x + bw_ful <= left_limit { ui.draw_pill_btn(x, btn_y, bw_ful, btn_h, "Full", false, false, ACT_CAP_FULL, 0); x += bw_ful + tgap }
+    let bw_rec: i32 = dpi_px(ds, 44)
+    let rec_lbl: str = if vm.recording { "Stop" } else { "Rec" }
+    if x + bw_rec <= left_limit { ui.draw_pill_btn(x, btn_y, bw_rec, btn_h, rec_lbl, vm.recording, vm.recording, ACT_TOGGLE_RECORD, 0); x += bw_rec + dpi_px(ds, 6) }
 
-    ui.draw_pill_btn(x, 10, 58, 30, "Copy", false, false, ACT_COPY, 0); x += 64
-    ui.draw_pill_btn(x, 10, 84, 30, "Quick Save", false, false, ACT_QUICKSAVE, 0); x += 90
-    ui.draw_pill_btn(x, 10, 74, 30, "Save As...", false, false, ACT_SAVE_AS, 0); x += 82
-
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, x, 14, 1, 22, 40u8, 40u8, 54u8); x += 10
-
-    ui.draw_pill_btn(x, 10, 72, 30, "Beautify", false, false, ACT_BEAUTIFY, 0); x += 78
-    ui.draw_pill_btn(x, 10, 48, 30, "OCR", false, false, ACT_OCR, 0); x += 54
-    ui.draw_pill_btn(x, 10, 46, 30, "Pin", false, false, ACT_PIN, 0); x += 56
-
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, x, 14, 1, 22, 40u8, 40u8, 54u8); x += 10
-
-    ui.draw_pill_btn(x, 10, 52, 30, "Undo", false, false, ACT_UNDO, 0); x += 58
-    ui.draw_pill_btn(x, 10, 52, 30, "Redo", false, false, ACT_REDO, 0); x += 58
-    if vm.has_anns {
-        ui.draw_pill_btn(x, 10, 52, 30, "Clear", false, false, ACT_CLEAR, 0)
+    if x + dpi_px(ds, 8) <= left_limit {
+        fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, x, btn_y + dpi_px(ds, 4), 1, btn_h - dpi_px(ds, 8), 40u8, 40u8, 54u8)
+        x += dpi_px(ds, 6)
     }
 
-    // Top-right utilities
-    let rx: i32 = W - 14
-    rx -= 52; ui.draw_pill_btn(rx, 10, 52, 30, "Tray", false, false, ACT_CLOSE, 0); rx -= 8
-    rx -= 72; ui.draw_pill_btn(rx, 10, 72, 30, "Settings", ui.show_settings, false, ACT_TOGGLE_SETTINGS, 0); rx -= 8
-    rx -= 62; ui.draw_pill_btn(rx, 10, 62, 30, "Folder", false, false, ACT_OPEN_FOLDER, 0)
+    let bw_cpy: i32 = dpi_px(ds, 46)
+    if x + bw_cpy <= left_limit { ui.draw_pill_btn(x, btn_y, bw_cpy, btn_h, "Copy", false, false, ACT_COPY, 0); x += bw_cpy + tgap }
+    let bw_qs: i32 = dpi_px(ds, 46)
+    if x + bw_qs <= left_limit { ui.draw_pill_btn(x, btn_y, bw_qs, btn_h, "Save", false, false, ACT_QUICKSAVE, 0); x += bw_qs + tgap }
+    let bw_sa: i32 = dpi_px(ds, 58)
+    if x + bw_sa <= left_limit { ui.draw_pill_btn(x, btn_y, bw_sa, btn_h, "Save As", false, false, ACT_SAVE_AS, 0); x += bw_sa + tgap }
+    let bw_op: i32 = dpi_px(ds, 46)
+    if x + bw_op <= left_limit { ui.draw_pill_btn(x, btn_y, bw_op, btn_h, "Open", false, false, ACT_OPEN_IMAGE, 0); x += bw_op + tgap }
+    let bw_ps: i32 = dpi_px(ds, 48)
+    if x + bw_ps <= left_limit { ui.draw_pill_btn(x, btn_y, bw_ps, btn_h, "Paste", false, false, ACT_PASTE_IMAGE, 0); x += bw_ps + dpi_px(ds, 6) }
 
-    // 3. Properties Bar (y: 51..93)
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, 51, W, 42, 10u8, 10u8, 14u8)
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, 93, W, 1, 32u8, 32u8, 44u8)
+    if x + dpi_px(ds, 8) <= left_limit {
+        fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, x, btn_y + dpi_px(ds, 4), 1, btn_h - dpi_px(ds, 8), 40u8, 40u8, 54u8)
+        x += dpi_px(ds, 6)
+    }
 
-    ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, 11u32, "COLOR", 14, 51, 50, 42, 0, 112u8, 112u8, 132u8)
+    let bw_bt: i32 = dpi_px(ds, 60)
+    if x + bw_bt <= left_limit { ui.draw_pill_btn(x, btn_y, bw_bt, btn_h, "Beautify", false, false, ACT_BEAUTIFY, 0); x += bw_bt + tgap }
+    let bw_ocr: i32 = dpi_px(ds, 40)
+    if x + bw_ocr <= left_limit { ui.draw_pill_btn(x, btn_y, bw_ocr, btn_h, "OCR", false, false, ACT_OCR, 0); x += bw_ocr + tgap }
+    let bw_pin: i32 = dpi_px(ds, 36)
+    if x + bw_pin <= left_limit { ui.draw_pill_btn(x, btn_y, bw_pin, btn_h, "Pin", false, false, ACT_PIN, 0); x += bw_pin + dpi_px(ds, 6) }
+
+    if x + dpi_px(ds, 8) <= left_limit {
+        fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, x, btn_y + dpi_px(ds, 4), 1, btn_h - dpi_px(ds, 8), 40u8, 40u8, 54u8)
+        x += dpi_px(ds, 6)
+    }
+
+    let bw_un: i32 = dpi_px(ds, 44)
+    if x + bw_un <= left_limit { ui.draw_pill_btn(x, btn_y, bw_un, btn_h, "Undo", false, false, ACT_UNDO, 0); x += bw_un + tgap }
+    let bw_re: i32 = dpi_px(ds, 44)
+    if x + bw_re <= left_limit { ui.draw_pill_btn(x, btn_y, bw_re, btn_h, "Redo", false, false, ACT_REDO, 0); x += bw_re + tgap }
+    if vm.has_selection {
+        let bw_del: i32 = dpi_px(ds, 42)
+        if x + bw_del <= left_limit { ui.draw_pill_btn(x, btn_y, bw_del, btn_h, "Del", false, true, ACT_DELETE_SEL, 0); x += bw_del + tgap }
+    }
+    if vm.has_anns {
+        let bw_clr: i32 = dpi_px(ds, 46)
+        if x + bw_clr <= left_limit { ui.draw_pill_btn(x, btn_y, bw_clr, btn_h, "Clear", false, false, ACT_CLEAR, 0) }
+    }
+
+    // 3. Properties Bar
+    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, props_y, W, props_h, 10u8, 10u8, 14u8)
+    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, props_y + props_h, W, 1, 32u8, 32u8, 44u8)
+
+    // Properties right: Zoom controls & dimensions (laid out first so left controls never collide!)
+    let pbtn_h: i32 = dpi_px(ds, 26)
+    let pbtn_y: i32 = props_y + (props_h - pbtn_h) / 2
+    let zx: i32 = W - dpi_px(ds, 14)
+    let w_zp: i32 = dpi_px(ds, 28)
+    zx -= w_zp; ui.draw_pill_btn(zx, pbtn_y, w_zp, pbtn_h, "+", false, false, ACT_ZOOM_IN, 0); zx -= gap
+    let w_z1: i32 = dpi_px(ds, 46)
+    zx -= w_z1; ui.draw_pill_btn(zx, pbtn_y, w_z1, pbtn_h, "100%", !vm.zoom_fit && vm.zoom_pct == 100, false, ACT_ZOOM_100, 0); zx -= gap
+    let w_zf: i32 = dpi_px(ds, 36)
+    zx -= w_zf; ui.draw_pill_btn(zx, pbtn_y, w_zf, pbtn_h, "Fit", vm.zoom_fit, false, ACT_ZOOM_FIT, 0); zx -= gap
+    let w_zm: i32 = dpi_px(ds, 28)
+    zx -= w_zm; ui.draw_pill_btn(zx, pbtn_y, w_zm, pbtn_h, "-", false, false, ACT_ZOOM_OUT, 0); zx -= dpi_px(ds, 12)
+
+    let props_right_limit: i32 = zx
+    if ui.img_w > 0u32 && ui.img_h > 0u32 && zx > dpi_px(ds, 760) {
+        let dimb: str = "${ui.img_w} x ${ui.img_h} (${vm.zoom_pct}%)"
+        let dw_txt: i32 = dpi_px(ds, 170)
+        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_MONO, dpi_u(ds, 12u32), dimb, zx - dw_txt, props_y, dw_txt, props_h, 2, 174u8, 174u8, 192u8)
+        props_right_limit = zx - dw_txt - dpi_px(ds, 8)
+    }
+
+    ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 11u32), "COLOR", dpi_px(ds, 14), props_y, dpi_px(ds, 50), props_h, 0, 112u8, 112u8, 132u8)
 
     let pal: [u32; 10] = palette_u32()
-    let sx: i32 = 66
+    let sx: i32 = dpi_px(ds, 66)
     let pi: u64 = 0u64
     while pi < 10u64 {
         let col: u32 = pal[pi]
         let active: bool = col == vm.color_rgba
-        let sz: i32 = if active { 22 } else { 18 }
-        let sy: i32 = 51 + (42 - sz) / 2
-        let _ = ui.add_btn(sx - 2, sy - 2, sz + 4, sz + 4, ACT_SELECT_COLOR, col.to_i32())
-        let (cr, cg, cb): (u8, u8, u8) = unpack_rgb(col)
-        let (br, bg, bb): (u8, u8, u8) = if active { (255u8, 255u8, 255u8) } else { (68u8, 68u8, 86u8) }
-        draw_circle_aa(
-            mut ui.fb_bgra.items.slice_mut(0u64, total), W, H,
-            sx.to_f32() + sz.to_f32() * 0.5f32, sy.to_f32() + sz.to_f32() * 0.5f32,
-            sz.to_f32() * 0.5f32, cr, cg, cb, br, bg, bb, if active { 2.0f32 } else { 1.0f32 },
-        )
-        sx += 26
+        let sz: i32 = if active { dpi_px(ds, 22) } else { dpi_px(ds, 18) }
+        let sy: i32 = props_y + (props_h - sz) / 2
+        if sx + sz <= props_right_limit {
+            let _ = ui.add_btn(sx - 2, sy - 2, sz + 4, sz + 4, ACT_SELECT_COLOR, col.to_i32())
+            let (cr, cg, cb): (u8, u8, u8) = unpack_rgb(col)
+            let (br, bg, bb): (u8, u8, u8) = if active { (255u8, 255u8, 255u8) } else { (68u8, 68u8, 86u8) }
+            draw_circle_aa(
+                mut ui.fb_bgra.items.slice_mut(0u64, total), W, H,
+                sx.to_f32() + sz.to_f32() * 0.5f32, sy.to_f32() + sz.to_f32() * 0.5f32,
+                sz.to_f32() * 0.5f32, cr, cg, cb, br, bg, bb, if active { 2.0f32 * ds } else { 1.0f32 },
+            )
+        }
+        sx += dpi_px(ds, 25)
         pi += 1u64
     }
 
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, sx + 4, 62, 1, 20, 38u8, 38u8, 52u8)
-    sx += 16
+    if sx + dpi_px(ds, 20) <= props_right_limit {
+        fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, sx + dpi_px(ds, 4), props_y + dpi_px(ds, 11), 1, props_h - dpi_px(ds, 22), 38u8, 38u8, 52u8)
+        sx += dpi_px(ds, 14)
+    }
 
     if vm.tool_id == 8 || vm.tool_id == 9 {
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, 11u32, "STRENGTH", sx, 51, 72, 42, 0, 112u8, 112u8, 132u8)
-        sx += 76
-        ui.draw_pill_btn(sx, 59, 52, 26, "Light", vm.censor_str == 8, false, ACT_SET_STRENGTH, 8); sx += 58
-        ui.draw_pill_btn(sx, 59, 52, 26, "Med", vm.censor_str == 12, false, ACT_SET_STRENGTH, 12); sx += 58
-        ui.draw_pill_btn(sx, 59, 52, 26, "Heavy", vm.censor_str == 20, false, ACT_SET_STRENGTH, 20); sx += 58
+        let lbl_w: i32 = dpi_px(ds, 68)
+        if sx + lbl_w <= props_right_limit {
+            ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 11u32), "STRENGTH", sx, props_y, lbl_w, props_h, 0, 112u8, 112u8, 132u8)
+            sx += lbl_w + dpi_px(ds, 4)
+        }
+        let sw_b: i32 = dpi_px(ds, 50)
+        if sx + sw_b <= props_right_limit { ui.draw_pill_btn(sx, pbtn_y, sw_b, pbtn_h, "Light", vm.censor_str == 8, false, ACT_SET_STRENGTH, 8); sx += sw_b + gap }
+        if sx + sw_b <= props_right_limit { ui.draw_pill_btn(sx, pbtn_y, sw_b, pbtn_h, "Med", vm.censor_str == 12, false, ACT_SET_STRENGTH, 12); sx += sw_b + gap }
+        if sx + sw_b <= props_right_limit { ui.draw_pill_btn(sx, pbtn_y, sw_b, pbtn_h, "Heavy", vm.censor_str == 20, false, ACT_SET_STRENGTH, 20); sx += sw_b + gap }
     } else {
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, 11u32, "SIZE", sx, 51, 38, 42, 0, 112u8, 112u8, 132u8)
-        sx += 40
-        ui.draw_pill_btn(sx, 59, 44, 26, "2px", vm.stroke_w == 2, false, ACT_SET_STROKE, 2); sx += 50
-        ui.draw_pill_btn(sx, 59, 44, 26, "4px", vm.stroke_w == 4, false, ACT_SET_STROKE, 4); sx += 50
-        ui.draw_pill_btn(sx, 59, 44, 26, "6px", vm.stroke_w == 6, false, ACT_SET_STROKE, 6); sx += 50
-        ui.draw_pill_btn(sx, 59, 44, 26, "10px", vm.stroke_w == 10, false, ACT_SET_STROKE, 10); sx += 50
+        let lbl_w: i32 = dpi_px(ds, 34)
+        if sx + lbl_w <= props_right_limit {
+            ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 11u32), "SIZE", sx, props_y, lbl_w, props_h, 0, 112u8, 112u8, 132u8)
+            sx += lbl_w + dpi_px(ds, 4)
+        }
+        let sw_b: i32 = dpi_px(ds, 42)
+        if sx + sw_b <= props_right_limit { ui.draw_pill_btn(sx, pbtn_y, sw_b, pbtn_h, "2px", vm.stroke_w == 2, false, ACT_SET_STROKE, 2); sx += sw_b + gap }
+        if sx + sw_b <= props_right_limit { ui.draw_pill_btn(sx, pbtn_y, sw_b, pbtn_h, "4px", vm.stroke_w == 4, false, ACT_SET_STROKE, 4); sx += sw_b + gap }
+        if sx + sw_b <= props_right_limit { ui.draw_pill_btn(sx, pbtn_y, sw_b, pbtn_h, "6px", vm.stroke_w == 6, false, ACT_SET_STROKE, 6); sx += sw_b + gap }
+        if sx + sw_b <= props_right_limit { ui.draw_pill_btn(sx, pbtn_y, sw_b, pbtn_h, "10px", vm.stroke_w == 10, false, ACT_SET_STROKE, 10); sx += sw_b + gap }
     }
 
-    if vm.tool_id == 10 {
-        fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, sx + 4, 62, 1, 20, 38u8, 38u8, 52u8)
-        sx += 16
-        let _ = ui.add_btn(sx, 58, 220, 28, ACT_EDIT_TEXT, 0)
-        let (tr, tg, tb): (u8, u8, u8) = if ui.editing_text { (245u8, 22u8, 58u8) } else { (58u8, 58u8, 74u8) }
-        draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, sx, 58, 220, 28, 6, 18u8, 18u8, 26u8, tr, tg, tb, 1)
-        let tdisp: str = if ui.editing_text { "${ui.text_draft}|" } else { ui.text_draft.clone() }
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_UI, 13u32, tdisp, sx + 8, 58, 204, 28, 0, 245u8, 245u8, 250u8)
+    if vm.tool_id == 10 || (vm.tool_id == 12 && vm.has_selection) {
+        let box_w: i32 = std.num.min<i32>(dpi_px(ds, 220), props_right_limit - sx - dpi_px(ds, 14))
+        if box_w >= dpi_px(ds, 80) {
+            fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, sx + dpi_px(ds, 2), props_y + dpi_px(ds, 11), 1, props_h - dpi_px(ds, 22), 38u8, 38u8, 52u8)
+            sx += dpi_px(ds, 12)
+            let tb_h: i32 = dpi_px(ds, 28)
+            let tb_y: i32 = props_y + (props_h - tb_h) / 2
+            let _ = ui.add_btn(sx, tb_y, box_w, tb_h, ACT_EDIT_TEXT, 0)
+            let (tr, tg, tb): (u8, u8, u8) = if ui.editing_text { (245u8, 22u8, 58u8) } else { (58u8, 58u8, 74u8) }
+            draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, sx, tb_y, box_w, tb_h, dpi_px(ds, 6), 18u8, 18u8, 26u8, tr, tg, tb, 1)
+            let tdisp: str = if ui.editing_text { "${ui.text_draft}|" } else { ui.text_draft.clone() }
+            ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_UI, dpi_u(ds, 13u32), tdisp, sx + dpi_px(ds, 8), tb_y, box_w - dpi_px(ds, 16), tb_h, 0, 245u8, 245u8, 250u8)
+        }
     }
 
-    // Properties right: Image dims + Zoom controls
-    let zx: i32 = W - 14
-    zx -= 28; ui.draw_pill_btn(zx, 59, 28, 26, "+", false, false, ACT_ZOOM_IN, 0); zx -= 6
-    zx -= 46; ui.draw_pill_btn(zx, 59, 46, 26, "100%", !vm.zoom_fit && vm.zoom_pct == 100, false, ACT_ZOOM_100, 0); zx -= 6
-    zx -= 36; ui.draw_pill_btn(zx, 59, 36, 26, "Fit", vm.zoom_fit, false, ACT_ZOOM_FIT, 0); zx -= 6
-    zx -= 28; ui.draw_pill_btn(zx, 59, 28, 26, "-", false, false, ACT_ZOOM_OUT, 0); zx -= 14
+    // 4. Left 13-Tool Rail (Select + 12 drawing/censor/crop tools)
+    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, stage_top, rail_w, H - stage_top - status_h, 18u8, 18u8, 25u8)
+    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, rail_w, stage_top, 1, H - stage_top - status_h, 34u8, 34u8, 46u8)
 
-    if ui.img_w > 0u32 && ui.img_h > 0u32 {
-        let dimb: str = "${ui.img_w} x ${ui.img_h} (${vm.zoom_pct}%)"
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_MONO, 12u32, dimb, zx - 180, 51, 180, 42, 2, 174u8, 174u8, 192u8)
-    }
-
-    // 4. Left 12-Tool Rail (x: 0..70, y: 94..H-28)
-    let rail_w: i32 = 70
-    let status_h: i32 = 28
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, 94, rail_w, H - 94 - status_h, 18u8, 18u8, 25u8)
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, rail_w, 94, 1, H - 94 - status_h, 34u8, 34u8, 46u8)
-
-    let tool_labels: [str; 12] = ["Arrow", "Rect", "Box", "Oval", "Line", "Mark", "Draw", "Step", "Blur", "Pixel", "Text", "Crop"]
-    let tool_keys: [str; 12] = ["A", "R", "F", "E", "L", "H", "P", "N", "B", "M", "T", "K"]
-    let ty: i32 = 100
-    let th: i32 = std.num.clamp<i32>((H - 94 - status_h - 16) / 12, 32, 48)
+    let tool_ids: [i32; 13] = [12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let tool_labels: [str; 13] = ["Select", "Arrow", "Rect", "Box", "Oval", "Line", "Mark", "Draw", "Step", "Blur", "Pixel", "Text", "Crop"]
+    let tool_keys: [str; 13] = ["V", "A", "R", "F", "E", "L", "H", "P", "N", "B", "M", "T", "K"]
+    let ty: i32 = stage_top + dpi_px(ds, 6)
+    let th: i32 = std.num.clamp<i32>((H - stage_top - status_h - dpi_px(ds, 12)) / 13, dpi_px(ds, 28), dpi_px(ds, 46))
+    let r_pad: i32 = dpi_px(ds, 6)
     let ti: i32 = 0
-    while ti < 12 {
-        let active: bool = vm.tool_id == ti
-        let idx: i32 = ui.add_btn(6, ty, rail_w - 12, th - 4, ACT_SELECT_TOOL, ti)
+    while ti < 13 {
+        let tid: i32 = tool_ids[ti.to_u64()]
+        let active: bool = vm.tool_id == tid
+        let bh_i: i32 = th - dpi_px(ds, 3)
+        let idx: i32 = ui.add_btn(r_pad, ty, rail_w - r_pad * 2, bh_i, ACT_SELECT_TOOL, tid)
         let hov: bool = idx == ui.hover_idx
         let (br, bg, bb): (u8, u8, u8) = if active { (52u8, 14u8, 24u8) } else if hov { (34u8, 34u8, 46u8) } else { (18u8, 18u8, 25u8) }
         let (dr, dg, db): (u8, u8, u8) = if active { (245u8, 22u8, 58u8) } else { (br, bg, bb) }
-        draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 6, ty, rail_w - 12, th - 4, 7, br, bg, bb, dr, dg, db, 1)
+        draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, r_pad, ty, rail_w - r_pad * 2, bh_i, dpi_px(ds, 7), br, bg, bb, dr, dg, db, 1)
         let (kr, kg, kb): (u8, u8, u8) = if active { (255u8, 58u8, 92u8) } else { (220u8, 220u8, 232u8) }
         let (lr, lg, lb): (u8, u8, u8) = if active { (248u8, 248u8, 252u8) } else { (126u8, 126u8, 144u8) }
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, 13u32, tool_keys[ti.to_u64()], 6, ty + 2, rail_w - 12, (th - 4) / 2, 1, kr, kg, kb)
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_UI, 11u32, tool_labels[ti.to_u64()], 6, ty + (th - 4) / 2 - 1, rail_w - 12, (th - 4) / 2, 1, lr, lg, lb)
+        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 12u32), tool_keys[ti.to_u64()], r_pad, ty + 1, rail_w - r_pad * 2, bh_i / 2, 1, kr, kg, kb)
+        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_UI, dpi_u(ds, 10u32), tool_labels[ti.to_u64()], r_pad, ty + bh_i / 2 - 1, rail_w - r_pad * 2, bh_i / 2, 1, lr, lg, lb)
         ty += th
         ti += 1
     }
 
-    // 5. Center Canvas Stage (x: 71..W, y: 94..H-28)
+    // 5. Center Canvas Stage (with Zoom + Pan + Scrollbars + Selection Handles)
     let st_x: i32 = rail_w + 1
-    let st_y: i32 = 94
+    let st_y: i32 = stage_top
     let st_w: i32 = W - st_x
     let st_h: i32 = H - st_y - status_h
 
     if ui.img_w > 0u32 && ui.img_h > 0u32 && !ui.img_bgra.is_empty() {
-        let avail_w: f32 = std.num.max<f32>(64.0f32, (st_w - 36).to_f32())
-        let avail_h: f32 = std.num.max<f32>(64.0f32, (st_h - 36).to_f32())
+        let avail_w: f32 = std.num.max<f32>(64.0f32, (st_w - ui.sc(36)).to_f32())
+        let avail_h: f32 = std.num.max<f32>(64.0f32, (st_h - ui.sc(36)).to_f32())
         let sc: f32 = if vm.zoom_fit {
             std.num.min<f32>(1.0f32, std.num.min<f32>(avail_w / ui.img_w.to_f32(), avail_h / ui.img_h.to_f32()))
         } else {
@@ -783,8 +1055,15 @@ pub fn EditorUi.render(mut ui: EditorUi, vm: EditorViewModel) {
 
         let dw: i32 = std.num.max<i32>(1, std.f32.round(ui.img_w.to_f32() * sc_clamped).to_i32())
         let dh: i32 = std.num.max<i32>(1, std.f32.round(ui.img_h.to_f32() * sc_clamped).to_i32())
-        let dx: i32 = st_x + (st_w - dw) / 2
-        let dy: i32 = st_y + (st_h - dh) / 2
+
+        // Clamp pan offsets cleanly so image never gets completely lost off-screen
+        let max_px: i32 = if dw > st_w - 40 { (dw - st_w) / 2 + 40 } else { 0 }
+        let max_py: i32 = if dh > st_h - 40 { (dh - st_h) / 2 + 40 } else { 0 }
+        ui.pan_x = std.num.clamp<i32>(ui.pan_x, -max_px, max_px)
+        ui.pan_y = std.num.clamp<i32>(ui.pan_y, -max_py, max_py)
+
+        let dx: i32 = st_x + (st_w - dw) / 2 + ui.pan_x
+        let dy: i32 = st_y + (st_h - dh) / 2 + ui.pan_y
         ui.disp_x = dx
         ui.disp_y = dy
         ui.disp_w = dw
@@ -793,7 +1072,6 @@ pub fn EditorUi.render(mut ui: EditorUi, vm: EditorViewModel) {
         stroke_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, dx - 2, dy - 2, dw + 4, dh + 4, 1, 58u8, 58u8, 74u8)
         ui.ensure_scaled_cache(dw, dh)
 
-        // Blit scaled screenshot clipped to the stage rect
         let cy0: i32 = std.num.max<i32>(st_y, dy)
         let cy1: i32 = std.num.min<i32>(H - status_h, dy + dh)
         let cx0: i32 = std.num.max<i32>(st_x, dx)
@@ -813,8 +1091,40 @@ pub fn EditorUi.render(mut ui: EditorUi, vm: EditorViewModel) {
             }
         }
 
-        // Live rubber-band drag preview
-        if ui.dragging {
+        // Selection bounding box & resize handles for the selected annotation!
+        if vm.sel_bounds is .Some(sb) {
+            let sx0: i32 = dx + std.f32.round(sb.x.to_f32() * sc_clamped).to_i32()
+            let sy0: i32 = dy + std.f32.round(sb.y.to_f32() * sc_clamped).to_i32()
+            let sw0: i32 = std.num.max<i32>(4, std.f32.round(sb.w.to_f32() * sc_clamped).to_i32())
+            let sh0: i32 = std.num.max<i32>(4, std.f32.round(sb.h.to_f32() * sc_clamped).to_i32())
+            draw_dashed_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, sx0 - 3, sy0 - 3, sw0 + 6, sh0 + 6, 245u8, 22u8, 58u8)
+            let hsz: i32 = ui.sc(8)
+            for hp in vm.sel_handles {
+                let hx: i32 = dx + std.f32.round(hp.x.to_f32() * sc_clamped).to_i32()
+                let hy: i32 = dy + std.f32.round(hp.y.to_f32() * sc_clamped).to_i32()
+                fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, hx - hsz / 2, hy - hsz / 2, hsz, hsz, 248u8, 248u8, 252u8)
+                stroke_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, hx - hsz / 2, hy - hsz / 2, hsz, hsz, 2, 245u8, 22u8, 58u8)
+            }
+        }
+
+        // Scrollbar indicators when zoomed beyond stage bounds
+        if max_px > 0 && dw > st_w {
+            let track_w: i32 = st_w - 24
+            let thumb_w: i32 = std.num.max<i32>(32, (track_w * st_w) / dw)
+            let frac: f32 = (max_px - ui.pan_x).to_f32() / std.num.max<f32>(1.0f32, (max_px * 2).to_f32())
+            let tx: i32 = st_x + 12 + std.f32.round(frac * (track_w - thumb_w).to_f32()).to_i32()
+            fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, tx, H - status_h - 8, thumb_w, 5, 96u8, 96u8, 120u8)
+        }
+        if max_py > 0 && dh > st_h {
+            let track_h: i32 = st_h - 24
+            let thumb_h: i32 = std.num.max<i32>(32, (track_h * st_h) / dh)
+            let frac: f32 = (max_py - ui.pan_y).to_f32() / std.num.max<f32>(1.0f32, (max_py * 2).to_f32())
+            let ty_s: i32 = st_y + 12 + std.f32.round(frac * (track_h - thumb_h).to_f32()).to_i32()
+            fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, W - 8, ty_s, 5, thumb_h, 96u8, 96u8, 120u8)
+        }
+
+        // Live rubber-band drag preview (accurate arrowhead, translucent highlight, text box preview!)
+        if ui.dragging && !ui.drag_select_mode {
             let p0x: i32 = dx + std.f32.round(ui.drag_x0.to_f32() * sc_clamped).to_i32()
             let p0y: i32 = dy + std.f32.round(ui.drag_y0.to_f32() * sc_clamped).to_i32()
             let p1x: i32 = dx + std.f32.round(ui.drag_x1.to_f32() * sc_clamped).to_i32()
@@ -827,10 +1137,24 @@ pub fn EditorUi.render(mut ui: EditorUi, vm: EditorViewModel) {
                 unpack_rgb(vm.color_rgba)
             }
             let pw: i32 = std.f32.round(std.num.max<f32>(2.0f32, vm.stroke_w.to_f32() * sc_clamped)).to_i32()
-            if vm.tool_id == 0 || vm.tool_id == 4 {
+            if vm.tool_id == 0 {
+                draw_preview_arrow(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, p0x, p0y, p1x, p1y, pw, pr, pg, pb)
+            } else if vm.tool_id == 4 {
                 draw_preview_line(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, p0x, p0y, p1x, p1y, pw / 2, pr, pg, pb)
             } else if vm.tool_id == 3 {
                 draw_preview_ellipse(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, p0x, p0y, p1x, p1y, pw, pr, pg, pb)
+            } else if vm.tool_id == 5 {
+                let lx: i32 = std.num.min<i32>(p0x, p1x)
+                let ty2: i32 = std.num.min<i32>(p0y, p1y)
+                let rw2: i32 = std.num.max<i32>(1, std.num.max<i32>(p0x, p1x) - lx)
+                let rh2: i32 = std.num.max<i32>(1, std.num.max<i32>(p0y, p1y) - ty2)
+                fill_rect_alpha(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, lx, ty2, rw2, rh2, pr, pg, pb, 96u32)
+            } else if vm.tool_id == 2 {
+                let lx: i32 = std.num.min<i32>(p0x, p1x)
+                let ty2: i32 = std.num.min<i32>(p0y, p1y)
+                let rw2: i32 = std.num.max<i32>(1, std.num.max<i32>(p0x, p1x) - lx)
+                let rh2: i32 = std.num.max<i32>(1, std.num.max<i32>(p0y, p1y) - ty2)
+                fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, lx, ty2, rw2, rh2, pr, pg, pb)
             } else if vm.tool_id == 6 && ui.freehand_pts.len() >= 2u64 {
                 let k: u64 = 1u64
                 while k < ui.freehand_pts.len() {
@@ -846,6 +1170,14 @@ pub fn EditorUi.render(mut ui: EditorUi, vm: EditorViewModel) {
             } else if vm.tool_id == 7 {
                 let rad: f32 = std.num.max<f32>(12.0f32, pw.to_f32() * 3.0f32 + 8.0f32)
                 draw_ring_aa(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, p1x.to_f32(), p1y.to_f32(), rad, 1.5f32, pr, pg, pb)
+            } else if vm.tool_id == 10 {
+                // Live Text Callout preview at placement point (p1x, p1y)
+                let tprev: str = if ui.text_draft.is_empty() { "Note" } else { ui.text_draft.clone() }
+                let bw: i32 = std.num.max<i32>(dpi_px(ds, 60), ui.fonts.measure_width(FONT_BOLD, dpi_u(ds, 14u32), tprev) + dpi_px(ds, 20))
+                let bh: i32 = dpi_px(ds, 30)
+                fill_rect_alpha(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, p1x - dpi_px(ds, 8), p1y - dpi_px(ds, 6), bw, bh, 14u8, 14u8, 20u8, 220u32)
+                stroke_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, p1x - dpi_px(ds, 8), p1y - dpi_px(ds, 6), bw, bh, 2, pr, pg, pb)
+                ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 14u32), tprev, p1x, p1y - dpi_px(ds, 6), bw - dpi_px(ds, 12), bh, 0, 250u8, 250u8, 255u8)
             } else {
                 let lx: i32 = std.num.min<i32>(p0x, p1x)
                 let ty2: i32 = std.num.min<i32>(p0y, p1y)
@@ -858,79 +1190,151 @@ pub fn EditorUi.render(mut ui: EditorUi, vm: EditorViewModel) {
         ui.disp_w = 0
         ui.disp_h = 0
         let cx: i32 = st_x + st_w / 2
-        let cy: i32 = st_y + st_h / 2 - 40
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, 22u32, "Redshot v${APP_VERSION} — Pure Blood + Vulkan Editor", cx - 340, cy - 46, 680, 38, 1, 248u8, 248u8, 252u8)
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_UI, 13u32, "Capture Region (PrintScreen)  ·  Auto-Copy to Clipboard  ·  Local OCR (Ctrl+Shift+O)  ·  Pin  ·  Beautify", cx - 400, cy, 800, 28, 1, 158u8, 158u8, 176u8)
-        ui.draw_pill_btn(cx - 224, cy + 48, 140, 42, "Capture Region", false, true, ACT_CAP_REGION, 0)
-        ui.draw_pill_btn(cx - 70, cy + 48, 140, 42, "Capture Window", false, false, ACT_CAP_WINDOW, 0)
-        ui.draw_pill_btn(cx + 84, cy + 48, 140, 42, "Capture Full", false, false, ACT_CAP_FULL, 0)
+        let cy: i32 = st_y + st_h / 2 - dpi_px(ds, 40)
+        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 22u32), "Redshot v${APP_VERSION} — Native Screenshot Editor", cx - dpi_px(ds, 340), cy - dpi_px(ds, 46), dpi_px(ds, 680), dpi_px(ds, 38), 1, 248u8, 248u8, 252u8)
+        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_UI, dpi_u(ds, 13u32), "PrintScreen (Region)  ·  Ctrl+O (Open)  ·  Ctrl+V (Paste)  ·  Drop an image here", cx - dpi_px(ds, 380), cy, dpi_px(ds, 760), dpi_px(ds, 28), 1, 158u8, 158u8, 176u8)
+        let cbw: i32 = dpi_px(ds, 132)
+        let cbh: i32 = dpi_px(ds, 40)
+        let cg: i32 = dpi_px(ds, 10)
+        let row_w: i32 = cbw * 4 + cg * 3
+        let bx0: i32 = cx - row_w / 2
+        ui.draw_pill_btn(bx0, cy + dpi_px(ds, 48), cbw, cbh, "Capture Region", false, true, ACT_CAP_REGION, 0)
+        ui.draw_pill_btn(bx0 + (cbw + cg), cy + dpi_px(ds, 48), cbw, cbh, "Capture Window", false, false, ACT_CAP_WINDOW, 0)
+        ui.draw_pill_btn(bx0 + (cbw + cg) * 2, cy + dpi_px(ds, 48), cbw, cbh, "Open Image", false, false, ACT_OPEN_IMAGE, 0)
+        ui.draw_pill_btn(bx0 + (cbw + cg) * 3, cy + dpi_px(ds, 48), cbw, cbh, "Paste Image", false, false, ACT_PASTE_IMAGE, 0)
     }
 
-    // 6. Settings Modal Overlay
+    // 6. Bottom Status Bar
+    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, H - status_h, W, 1, 34u8, 34u8, 46u8)
+    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, H - status_h + 1, W, status_h - 1, 16u8, 16u8, 22u8)
+
+    let dirty_mark: str = if vm.dirty { "* " } else { "" }
+    let left_status: str = "${dirty_mark}${vm.status_txt}"
+    ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_UI, dpi_u(ds, 11u32), left_status, dpi_px(ds, 12), H - status_h + 1, W / 2 + dpi_px(ds, 80), status_h - 1, 0, 178u8, 178u8, 196u8)
+
+    let dpi_pct: i32 = std.f32.round(ds * 100.0f32).to_i32()
+    let key_hint: str = if vm.prtscn_ok { "PrintScreen Active" } else if std.os.target() is .Windows { "Ctrl+Alt+S (Settings -> Claim PrtScn)" } else { "Wayland/X11" }
+    let right_bar: str = "DPI ${dpi_pct}%  ·  ${key_hint}"
+    let (gr, gg, gb): (u8, u8, u8) = if vm.prtscn_ok { (34u8, 197u8, 94u8) } else { (250u8, 204u8, 21u8) }
+    ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_MONO, dpi_u(ds, 11u32), right_bar, W / 2 + dpi_px(ds, 80), H - status_h + 1, W - (W / 2 + dpi_px(ds, 92)), status_h - 1, 2, gr, gg, gb)
+
+    // 7. Settings Modal Overlay (dims backdrop and clears background buttons so NOTHING behind it is clickable!)
     if ui.show_settings {
-        let mw: i32 = 480
-        let mh: i32 = 456
+        dim_backdrop(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H)
+        ui.btns.clear()
+
+        let is_win: bool = std.os.target() is .Windows
+        let mw: i32 = std.num.min<i32>(W - dpi_px(ds, 24), dpi_px(ds, 520))
+        let mh: i32 = std.num.min<i32>(H - dpi_px(ds, 24), dpi_px(ds, if is_win { 570 } else { 530 }))
         let mx: i32 = (W - mw) / 2
         let my: i32 = (H - mh) / 2
-        draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, mx, my, mw, mh, 12, 18u8, 18u8, 26u8, 245u8, 22u8, 58u8, 2)
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, 20u32, "Redshot Settings", mx + 20, my + 16, mw - 80, 32, 0, 248u8, 248u8, 252u8)
-        ui.draw_pill_btn(mx + mw - 44, my + 16, 28, 28, "X", false, false, ACT_TOGGLE_SETTINGS, 0)
+        ui.modal_x0 = mx
+        ui.modal_y0 = my
+        ui.modal_x1 = mx + mw
+        ui.modal_y1 = my + mh
 
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, 13u32, "After Capture", mx + 20, my + 60, mw - 40, 22, 0, 180u8, 180u8, 198u8)
+        draw_round_box(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, mx, my, mw, mh, dpi_px(ds, 12), 18u8, 18u8, 26u8, 245u8, 22u8, 58u8, 2)
+        let mp: i32 = dpi_px(ds, 20)
+        let row_w: i32 = mw - mp * 2
+        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 20u32), "Redshot Settings", mx + mp, my + dpi_px(ds, 14), row_w - dpi_px(ds, 40), dpi_px(ds, 30), 0, 248u8, 248u8, 252u8)
+        ui.draw_pill_btn(mx + mw - dpi_px(ds, 44), my + dpi_px(ds, 14), dpi_px(ds, 28), dpi_px(ds, 28), "X", false, false, ACT_TOGGLE_SETTINGS, 0)
+
+        let cy_m: i32 = my + dpi_px(ds, 54)
+        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 12u32), "After Capture", mx + mp, cy_m, row_w, dpi_px(ds, 20), 0, 180u8, 180u8, 198u8)
+        cy_m += dpi_px(ds, 24)
         let pan: [str; 5] = ["Ask", "Editor", "Clipboard", "Save", "Copy+Save"]
+        let pa_w: i32 = (row_w - gap * 4) / 5
         let i: i32 = 0
         while i < 5 {
-            ui.draw_pill_btn(mx + 20 + i * 88, my + 88, 82, 28, pan[i.to_u64()], vm.post_act == i, false, ACT_SET_POST_ACTION, i)
+            ui.draw_pill_btn(mx + mp + i * (pa_w + gap), cy_m, pa_w, dpi_px(ds, 26), pan[i.to_u64()], vm.post_act == i, false, ACT_SET_POST_ACTION, i)
             i += 1
         }
 
-        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, 13u32, "Default Format", mx + 20, my + 132, mw - 40, 22, 0, 180u8, 180u8, 198u8)
+        cy_m += dpi_px(ds, 36)
+        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 12u32), "Format & JPEG Quality", mx + mp, cy_m, row_w, dpi_px(ds, 20), 0, 180u8, 180u8, 198u8)
+        cy_m += dpi_px(ds, 24)
         let fmn: [str; 3] = ["PNG", "JPG", "BMP"]
+        let fm_w: i32 = dpi_px(ds, 56)
         let fi: i32 = 0
         while fi < 3 {
-            ui.draw_pill_btn(mx + 20 + fi * 74, my + 158, 66, 28, fmn[fi.to_u64()], vm.fmt_id == fi, false, ACT_SET_FORMAT, fi)
+            ui.draw_pill_btn(mx + mp + fi * (fm_w + gap), cy_m, fm_w, dpi_px(ds, 26), fmn[fi.to_u64()], vm.fmt_id == fi, false, ACT_SET_FORMAT, fi)
             fi += 1
         }
+        let qx: i32 = mx + mp + 3 * (fm_w + gap) + dpi_px(ds, 10)
+        let qvals: [i32; 4] = [75, 85, 92, 100]
+        let qlbls: [str; 4] = ["75%", "85%", "92%", "100%"]
+        let qw: i32 = dpi_px(ds, 48)
+        let qi: i32 = 0
+        while qi < 4 {
+            ui.draw_pill_btn(qx + qi * (qw + dpi_px(ds, 4)), cy_m, qw, dpi_px(ds, 26), qlbls[qi.to_u64()], vm.jpeg_quality.to_i32() == qvals[qi.to_u64()], false, ACT_SET_QUALITY, qvals[qi.to_u64()])
+            qi += 1
+        }
 
-        ui.draw_pill_btn(mx + 20, my + 204, 440, 30,
-            if vm.auto_copy { "Auto-Copy Screenshots to Clipboard: ON" } else { "Auto-Copy Screenshots to Clipboard: OFF" },
+        cy_m += dpi_px(ds, 36)
+        ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_BOLD, dpi_u(ds, 12u32), "Capture Delay & Video MP4 FPS", mx + mp, cy_m, row_w, dpi_px(ds, 20), 0, 180u8, 180u8, 198u8)
+        cy_m += dpi_px(ds, 24)
+        let dvals: [i32; 3] = [0, 3000, 5000]
+        let dlbls: [str; 3] = ["0s", "3s", "5s"]
+        let dw_b: i32 = dpi_px(ds, 52)
+        let di: i32 = 0
+        while di < 3 {
+            ui.draw_pill_btn(mx + mp + di * (dw_b + gap), cy_m, dw_b, dpi_px(ds, 26), dlbls[di.to_u64()], vm.delay_ms.to_i32() == dvals[di.to_u64()], false, ACT_SET_DELAY, dvals[di.to_u64()])
+            di += 1
+        }
+        let fx: i32 = mx + mp + 3 * (dw_b + gap) + dpi_px(ds, 12)
+        let fvals: [i32; 2] = [30, 60]
+        let flbls: [str; 2] = ["30 FPS", "60 FPS"]
+        let fw_b: i32 = dpi_px(ds, 72)
+        let vfi: i32 = 0
+        while vfi < 2 {
+            ui.draw_pill_btn(fx + vfi * (fw_b + gap), cy_m, fw_b, dpi_px(ds, 26), flbls[vfi.to_u64()], vm.video_fps.to_i32() == fvals[vfi.to_u64()], false, ACT_SET_VIDEO_FPS, fvals[vfi.to_u64()])
+            vfi += 1
+        }
+
+        cy_m += dpi_px(ds, 38)
+        let row_h: i32 = dpi_px(ds, 28)
+        let row_step: i32 = dpi_px(ds, 34)
+        ui.draw_pill_btn(mx + mp, cy_m, row_w, row_h, "Save Folder: ${vm.save_dir}  (Click to Change)", false, false, ACT_PICK_FOLDER, 0)
+        cy_m += row_step
+        ui.draw_pill_btn(mx + mp, cy_m, row_w, row_h,
+            if vm.auto_copy { "Auto-Copy on Capture / Close: ON" } else { "Auto-Copy on Capture / Close: OFF" },
             vm.auto_copy, false, ACT_TOGGLE_AUTO_COPY, 0)
-        ui.draw_pill_btn(mx + 20, my + 242, 440, 30,
+        cy_m += row_step
+        ui.draw_pill_btn(mx + mp, cy_m, row_w, row_h,
             if vm.inc_cur { "Include Mouse Cursor: ON" } else { "Include Mouse Cursor: OFF" },
             vm.inc_cur, false, ACT_TOGGLE_CURSOR, 0)
-        ui.draw_pill_btn(mx + 20, my + 280, 440, 30,
+        cy_m += row_step
+        ui.draw_pill_btn(mx + mp, cy_m, row_w, row_h,
             if vm.play_snd { "Shutter Sound: ON" } else { "Shutter Sound: OFF" },
             vm.play_snd, false, ACT_TOGGLE_SOUND, 0)
-        let auto_lbl: str = if std.os.target() is .Windows {
+        cy_m += row_step
+        ui.draw_pill_btn(mx + mp, cy_m, row_w, row_h,
+            if vm.min_to_tray { "Close Window to Tray: ON" } else { "Close Window to Tray: OFF (Exit on Close)" },
+            vm.min_to_tray, false, ACT_TOGGLE_MIN_TRAY, 0)
+        cy_m += row_step
+        let auto_lbl: str = if is_win {
             if vm.autostart { "Start in Tray with Windows: ON" } else { "Start in Tray with Windows: OFF" }
         } else {
             if vm.autostart { "Start in Tray on Login: ON" } else { "Start in Tray on Login: OFF" }
         }
-        ui.draw_pill_btn(mx + 20, my + 318, 440, 30, auto_lbl, vm.autostart, false, ACT_TOGGLE_AUTOSTART, 0)
-        ui.draw_pill_btn(mx + 20, my + 360, 440, 34,
-            if vm.prtscn_ok { "PrintScreen Key: Active (Owned by Redshot)" } else { "Claim PrintScreen Key (Disable Win11 Snipping)" },
-            vm.prtscn_ok, !vm.prtscn_ok, ACT_CLAIM_PRTSCN, 0)
-        ui.draw_pill_btn(mx + 20, my + 402, 440, 34,
+        ui.draw_pill_btn(mx + mp, cy_m, row_w, row_h, auto_lbl, vm.autostart, false, ACT_TOGGLE_AUTOSTART, 0)
+        cy_m += row_step
+        if is_win {
+            ui.draw_pill_btn(mx + mp, cy_m, row_w, dpi_px(ds, 32),
+                if vm.prtscn_ok { "PrintScreen Key: Active (Owned by Redshot)" } else { "Claim PrintScreen Key (Disable Win11 Snipping)" },
+                vm.prtscn_ok, !vm.prtscn_ok, ACT_CLAIM_PRTSCN, 0)
+            cy_m += dpi_px(ds, 38)
+        }
+        ui.draw_pill_btn(mx + mp, cy_m, row_w, dpi_px(ds, 32),
             "Check for Updates (Current: v${APP_VERSION})",
             false, false, ACT_CHECK_UPDATE, 0)
     }
-
-    // 7. Bottom Status Bar (y: H-28..H)
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, H - status_h, W, 1, 34u8, 34u8, 46u8)
-    fill_rect(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, 0, H - status_h + 1, W, status_h - 1, 16u8, 16u8, 22u8)
-
-    ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_UI, 11u32, vm.status_txt, 12, H - status_h + 1, W / 2 + 80, status_h - 1, 0, 178u8, 178u8, 196u8)
-
-    let key_hint: str = if vm.prtscn_ok { "PrintScreen Active" } else { "Ctrl+Alt+S (Settings -> Claim PrtScn)" }
-    let gpu_bar: str = "${vm.gpu_name}  ·  ${key_hint}"
-    let (gr, gg, gb): (u8, u8, u8) = if vm.prtscn_ok { (34u8, 197u8, 94u8) } else { (250u8, 204u8, 21u8) }
-    ui.fonts.draw_text_bgra(mut ui.fb_bgra.items.slice_mut(0u64, total), W, H, FONT_MONO, 11u32, gpu_bar, W / 2 + 80, H - status_h + 1, W - (W / 2 + 92), status_h - 1, 2, gr, gg, gb)
 
     ui.dirty = false
 }
 
 // ============================================================================
-// Pure-Blood Input, Hit-Testing, Dragging & Shortcut Router
+// Pure-Blood Input, Hit-Testing, Selection, Pan/Zoom & Shortcut Router
 // ============================================================================
 
 priv fn EditorUi.hit_test(ui: EditorUi, x: i32, y: i32) -> i32 {
@@ -961,16 +1365,22 @@ priv fn action_from_btn(act: i32, arg0: i32) -> EditorAction {
     else if act == ACT_CAP_REGION { .CapRegion }
     else if act == ACT_CAP_WINDOW { .CapWindow }
     else if act == ACT_CAP_FULL { .CapFull }
+    else if act == ACT_TOGGLE_RECORD { .ToggleRecord }
+    else if act == ACT_SET_VIDEO_FPS { .SetVideoFps(arg0) }
+    else if act == ACT_OPEN_IMAGE { .OpenImage }
+    else if act == ACT_PASTE_IMAGE { .PasteImage }
     else if act == ACT_COPY { .Copy }
     else if act == ACT_QUICKSAVE { .QuickSave }
     else if act == ACT_SAVE_AS { .SaveAs }
     else if act == ACT_UNDO { .Undo }
     else if act == ACT_REDO { .Redo }
     else if act == ACT_CLEAR { .Clear }
+    else if act == ACT_DELETE_SEL { .DeleteSelected }
     else if act == ACT_BEAUTIFY { .Beautify }
     else if act == ACT_OCR { .Ocr }
     else if act == ACT_PIN { .Pin }
     else if act == ACT_OPEN_FOLDER { .OpenFolder }
+    else if act == ACT_PICK_FOLDER { .PickSaveFolder }
     else if act == ACT_SELECT_TOOL { .SelectTool(arg0) }
     else if act == ACT_SELECT_COLOR { .SelectColor(arg0.to_u32()) }
     else if act == ACT_SET_STROKE { .SetStroke(arg0) }
@@ -983,6 +1393,9 @@ priv fn action_from_btn(act: i32, arg0: i32) -> EditorAction {
     else if act == ACT_TOGGLE_SOUND { .ToggleSound }
     else if act == ACT_TOGGLE_AUTOSTART { .ToggleAutostart }
     else if act == ACT_TOGGLE_AUTO_COPY { .ToggleAutoCopy }
+    else if act == ACT_TOGGLE_MIN_TRAY { .ToggleMinToTray }
+    else if act == ACT_SET_DELAY { .SetDelayMs(arg0) }
+    else if act == ACT_SET_QUALITY { .SetJpegQuality(arg0) }
     else if act == ACT_SET_POST_ACTION { .SetPostAction(arg0) }
     else if act == ACT_SET_FORMAT { .SetFormat(arg0) }
     else if act == ACT_CLAIM_PRTSCN { .ClaimPrtscn }
@@ -990,9 +1403,16 @@ priv fn action_from_btn(act: i32, arg0: i32) -> EditorAction {
     else { .None }
 }
 
-pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i32, a1: i32) -> EditorAction {
+pub fn EditorUi.handle_raw_event_ext(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i32, a1: i32, a2: i32, a3: i32) -> EditorAction {
     if ev == WIN_EV_CLOSE {
         return .Close
+    }
+    if ev == WIN_EV_DROP_FILE {
+        return .DropFile
+    }
+    if ev == WIN_EV_DPI_CHANGED {
+        ui.set_dpi(a0)
+        return .Repaint
     }
     if ev == WIN_EV_ENTER_SIZEMOVE {
         ui.in_size_move = true
@@ -1016,13 +1436,50 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
         ui.dirty = true
         return .Repaint
     }
+    if ev == WIN_EV_MOUSE_WHEEL {
+        if ui.show_settings {
+            return .None
+        }
+        let delta: i32 = a2
+        let mods: i32 = a3
+        if (mods & MOD_SHIFT) != 0 {
+            ui.pan_x += if delta > 0 { 60 } else { -60 }
+            ui.dirty = true
+            return .Repaint
+        }
+        if delta > 0 { return .ZoomIn }
+        if delta < 0 { return .ZoomOut }
+        return .None
+    }
     if ev == WIN_EV_MOUSE_MOVE {
+        if ui.panning {
+            ui.pan_x = ui.pan_orig_x + (a0 - ui.pan_start_x)
+            ui.pan_y = ui.pan_orig_y + (a1 - ui.pan_start_y)
+            ui.dirty = true
+            return .Repaint
+        }
         if ui.dragging {
-            if ui.client_to_img(a0, a1) is .Some((ix, iy)) {
+            if ui.client_to_img(a0, a1) is .Some((raw_x, raw_y)) {
+                let shift: bool = (a2 & MOD_SHIFT) != 0
+                let (ix, iy): (i32, i32) = if !ui.drag_select_mode && shift {
+                    constrain_drag_end(tool_from_id_ui(tool_id), ui.drag_x0, ui.drag_y0, raw_x, raw_y)
+                } else {
+                    (raw_x, raw_y)
+                }
                 if ix != ui.drag_x1 || iy != ui.drag_y1 {
+                    let step_dx: i32 = ix - ui.drag_x1
+                    let step_dy: i32 = iy - ui.drag_y1
                     ui.drag_x1 = ix
                     ui.drag_y1 = iy
-                    if tool_id == 6 && ui.freehand_pts.len() < 1024u64 {
+                    if ui.drag_select_mode {
+                        if ui.drag_select_handle == HIT_BODY {
+                            return .SelectMove { dx: step_dx, dy: step_dy }
+                        } else if ui.drag_select_handle >= HIT_START {
+                            return .SelectResize { nx: ix, ny: iy }
+                        }
+                        return .None
+                    }
+                    if tool_id == 6 && ui.freehand_pts.len() < 2048u64 {
                         let n: u64 = ui.freehand_pts.len()
                         let lx: i32 = if n > 0u64 { ui.freehand_pts[n - 1u64].x } else { -9999 }
                         let ly: i32 = if n > 0u64 { ui.freehand_pts[n - 1u64].y } else { -9999 }
@@ -1045,12 +1502,25 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
         return .None
     }
     if ev == WIN_EV_MOUSE_DOWN {
+        let btn: i32 = if a2 == 0 { BTN_LEFT } else { a2 }
+        if btn == BTN_MIDDLE || (btn == BTN_LEFT && ui.space_down && !ui.show_settings) {
+            ui.panning = true
+            ui.pan_start_x = a0
+            ui.pan_start_y = a1
+            ui.pan_orig_x = ui.pan_x
+            ui.pan_orig_y = ui.pan_y
+            return .None
+        }
+        if btn != BTN_LEFT {
+            return .None
+        }
         let hi: i32 = ui.hit_test(a0, a1)
         if hi >= 0 {
             let b: HitBtn = ui.btns[hi.to_u64()]
             if b.act == ACT_TOGGLE_SETTINGS {
                 ui.show_settings = !ui.show_settings
                 ui.editing_text = false
+                ui.hover_idx = -1
                 ui.dirty = true
                 return .Repaint
             }
@@ -1062,8 +1532,21 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
             ui.editing_text = false
             return action_from_btn(b.act, b.arg0)
         }
+        // Modal backdrop click-blocking: clicking outside Settings closes it and NEVER triggers anything behind it!
+        if ui.show_settings {
+            if a0 < ui.modal_x0 || a0 > ui.modal_x1 || a1 < ui.modal_y0 || a1 > ui.modal_y1 {
+                ui.show_settings = false
+                ui.hover_idx = -1
+                ui.dirty = true
+                return .Repaint
+            }
+            return .None
+        }
         ui.editing_text = false
-        if !ui.show_settings && ui.img_w > 0u32 &&
+        let stage_top: i32 = ui.sc(50) + ui.sc(42) + 2
+        let rail_w: i32 = ui.sc(70)
+        let status_h: i32 = ui.sc(28)
+        if ui.img_w > 0u32 && a0 >= rail_w + 1 && a1 >= stage_top && a1 < ui.win_h - status_h &&
             a0 >= ui.disp_x && a0 <= ui.disp_x + ui.disp_w &&
             a1 >= ui.disp_y && a1 <= ui.disp_y + ui.disp_h {
             if ui.client_to_img(a0, a1) is .Some((ix, iy)) {
@@ -1072,6 +1555,13 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
                 ui.drag_y0 = iy
                 ui.drag_x1 = ix
                 ui.drag_y1 = iy
+                if tool_id == 12 {
+                    ui.drag_select_mode = true
+                    ui.drag_select_handle = HIT_NONE
+                    let tol: i32 = std.num.max<i32>(8, std.f32.round(10.0f32 / std.num.max<f32>(0.25f32, ui.img_scale)).to_i32())
+                    return .SelectDown { x: ix, y: iy, tol: tol }
+                }
+                ui.drag_select_mode = false
                 ui.freehand_pts.clear()
                 ui.freehand_pts.push(Pt { x: ix, y: iy })
                 ui.dirty = true
@@ -1081,13 +1571,28 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
         return .None
     }
     if ev == WIN_EV_MOUSE_UP {
+        if ui.panning {
+            ui.panning = false
+            return .None
+        }
         if ui.dragging {
             ui.dragging = false
-            let ix: i32 = ui.drag_x1
-            let iy: i32 = ui.drag_y1
+            if ui.drag_select_mode {
+                ui.drag_select_mode = false
+                ui.drag_select_handle = HIT_NONE
+                return .Repaint
+            }
+            let raw_x: i32 = ui.drag_x1
+            let raw_y: i32 = ui.drag_y1
             if ui.client_to_img(a0, a1) is .Some((nx, ny)) {
-                ix = nx
-                iy = ny
+                raw_x = nx
+                raw_y = ny
+            }
+            let shift: bool = (a3 & MOD_SHIFT) != 0
+            let (ix, iy): (i32, i32) = if shift {
+                constrain_drag_end(tool_from_id_ui(tool_id), ui.drag_x0, ui.drag_y0, raw_x, raw_y)
+            } else {
+                (raw_x, raw_y)
             }
             let pts: Vec<Pt> = []
             for p in ui.freehand_pts {
@@ -1099,9 +1604,8 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
         return .None
     }
     if ev == WIN_EV_CHAR {
-        if ui.editing_text && tool_id == 10 {
+        if ui.editing_text {
             if a0 == 8 {
-                // Backspace
                 let bytes: Vec<u8> = std.bytes.of_str(ui.text_draft)
                 if !bytes.is_empty() {
                     let _: bool = try { let _ = bytes.pop()?; true } catch { std.NotFound { .. } => false }
@@ -1109,11 +1613,16 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
                     ui.dirty = true
                     return .TextChange(ui.text_draft.clone())
                 }
-            } else if a0 == 13 || a0 == 27 {
+            } else if a0 == 13 {
+                // Enter inserts newline if Shift held, else finishes text editing
                 ui.editing_text = false
                 ui.dirty = true
                 return .Repaint
-            } else if a0 >= 32 && a0 < 127 && ui.text_draft.len() < 96u64 {
+            } else if a0 == 27 {
+                ui.editing_text = false
+                ui.dirty = true
+                return .Repaint
+            } else if a0 >= 32 && a0 < 127 && ui.text_draft.len() < 160u64 {
                 let bytes: Vec<u8> = std.bytes.of_str(ui.text_draft)
                 bytes.push(a0.to_u8())
                 ui.text_draft = std.text.from_utf8_lossy(bytes.view_of())
@@ -1123,11 +1632,26 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
         }
         return .None
     }
+    if ev == WIN_EV_KEY_UP {
+        if a0 == 32 {
+            ui.space_down = false
+        }
+        return .None
+    }
     if ev == WIN_EV_KEY_DOWN {
         let key: i32 = a0
         let mods: i32 = a1
         let ctrl: bool = (mods & MOD_CTRL) != 0
         let shift: bool = (mods & MOD_SHIFT) != 0
+        if key == 32 && !ui.editing_text {
+            ui.space_down = true
+            return .None
+        }
+        if key == 13 && ui.editing_text && shift && ui.text_draft.len() < 160u64 {
+            ui.text_draft = "${ui.text_draft}\n"
+            ui.dirty = true
+            return .TextChange(ui.text_draft.clone())
+        }
         if key == 27 {
             if ui.show_settings {
                 ui.show_settings = false
@@ -1143,7 +1667,10 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
         }
         if ctrl {
             if key == 67 { return .Copy }
+            if key == 79 { return .OpenImage }
+            if key == 86 { return if ui.editing_text { .PasteText } else { .PasteImage } }
             if key == 83 { return if shift { .SaveAs } else { .QuickSave } }
+            if key == 82 && shift { return .ToggleRecord }
             if key == 90 { return .Undo }
             if key == 89 { return .Redo }
             if key == 80 { return .Pin }
@@ -1151,6 +1678,8 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
             return .None
         }
         if !ui.editing_text {
+            if key == 46 || key == 8 { return .DeleteSelected }
+            if key == 86 { return .SelectTool(12) }
             if key == 65 { return .SelectTool(0) }
             if key == 82 { return .SelectTool(1) }
             if key == 70 { return .SelectTool(2) }
@@ -1168,4 +1697,9 @@ pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i3
         }
     }
     .None
+}
+
+/// Backward-compatible 4-arg event wrapper (defaults a2=0, a3=0).
+pub fn EditorUi.handle_raw_event(mut ui: EditorUi, tool_id: i32, ev: i32, a0: i32, a1: i32) -> EditorAction {
+    ui.handle_raw_event_ext(tool_id, ev, a0, a1, 0, 0)
 }

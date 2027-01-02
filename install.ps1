@@ -1,8 +1,8 @@
-<#
+﻿<#
 .SYNOPSIS
     Installs Redshot (Windows x64) into %LOCALAPPDATA%\Programs\Redshot with zero UAC,
-    SHA-256 verification, Start Menu shortcut, Add/Remove Programs uninstaller,
-    tray autostart, and PrintScreen key setup.
+    strict fail-closed SHA-256 verification, Start Menu shortcut, Add/Remove Programs
+    uninstaller, tray autostart, and PrintScreen key setup.
 .EXAMPLE
     irm https://raw.githubusercontent.com/reyjakai/redshot/main/install.ps1 | iex
 #>
@@ -22,8 +22,8 @@ $ExePath = Join-Path $InstallDir "redshot.exe"
 $UninstallScript = Join-Path $InstallDir "uninstall.ps1"
 
 Write-Host ""
-Write-Host "  Redshot Installer (Blood + Vulkan Screenshot Editor)" -ForegroundColor Red
-Write-Host "  ----------------------------------------------------" -ForegroundColor DarkGray
+Write-Host "  Redshot Installer (Native Blood Screenshot & Annotation Editor)" -ForegroundColor Red
+Write-Host "  ---------------------------------------------------------------" -ForegroundColor DarkGray
 
 # 1. Resolve release metadata
 $apiUrl = if ($Version -eq "latest") {
@@ -44,30 +44,30 @@ if (-not $exeAsset) {
     throw "Release $verTag does not contain redshot.exe"
 }
 $sumsAsset = $rel.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
+if (-not $sumsAsset) {
+    throw "Release $verTag is missing SHA256SUMS.txt — refusing unverified install"
+}
 
-# 2. Download to temp & verify SHA-256 (no browser Zone.Identifier Mark-of-the-Web!)
+# 2. Download to temp & strictly verify SHA-256 (fail-closed!)
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $tmpExe = Join-Path $InstallDir "redshot.exe.download"
 
 Write-Host "[2/5] Downloading Redshot $verTag ($([Math]::Round($exeAsset.size / 1024, 0)) KiB)..." -ForegroundColor Cyan
 Invoke-WebRequest -Uri $exeAsset.browser_download_url -OutFile $tmpExe -UseBasicParsing -Headers $headers
 
-$actualHash = (Get-FileHash -Algorithm SHA256 $tmpExe).Hash.ToLower()
-if ($sumsAsset) {
-    $sumsText = (Invoke-WebRequest -Uri $sumsAsset.browser_download_url -UseBasicParsing -Headers $headers).Content
-    $expectedLine = ($sumsText -split "`r?`n") | Where-Object { $_ -match "\bredshot\.exe\s*$" } | Select-Object -First 1
-    if ($expectedLine) {
-        $expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToLower()
-        if ($actualHash -ne $expectedHash) {
-            Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
-            throw "SHA-256 mismatch! Expected $expectedHash, got $actualHash"
-        }
-        Write-Host "      SHA-256 verified ($($actualHash.Substring(0, 16))...)" -ForegroundColor Green
-    }
+$sumsText = (Invoke-WebRequest -Uri $sumsAsset.browser_download_url -UseBasicParsing -Headers $headers).Content
+$expectedLine = ($sumsText -split "`r?`n") | Where-Object { $_.Trim() -match "^[0-9a-fA-F]{64}\s+\*?redshot\.exe$" } | Select-Object -First 1
+if (-not $expectedLine) {
+    Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
+    throw "SHA256SUMS.txt does not contain a valid checksum entry for redshot.exe"
 }
-
-# Ensure no Mark-of-the-Web ADS exists
-Unblock-File -Path $tmpExe -ErrorAction SilentlyContinue
+$expectedHash = ($expectedLine.Trim() -split "\s+")[0].ToLower()
+$actualHash = (Get-FileHash -Algorithm SHA256 $tmpExe).Hash.ToLower()
+if ($actualHash -ne $expectedHash) {
+    Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
+    throw "SHA-256 mismatch! Expected $expectedHash, got $actualHash"
+}
+Write-Host "      SHA-256 verified ($($actualHash.Substring(0, 16))...)" -ForegroundColor Green
 
 # 3. Stop running Redshot cleanly (if upgrading) and place binary
 Write-Host "[3/5] Installing to $InstallDir..." -ForegroundColor Cyan
@@ -75,7 +75,8 @@ Get-Process -Name "redshot" -ErrorAction SilentlyContinue | Stop-Process -Force 
 Start-Sleep -Milliseconds 200
 Move-Item -Force $tmpExe $ExePath
 
-# Write clean uninstaller
+# Write clean uninstaller (also removes config and restores Snipping Tool PrintScreen setting)
+$configDir = Join-Path $env:LOCALAPPDATA "Redshot"
 @"
 `$ErrorActionPreference = 'SilentlyContinue'
 Get-Process -Name 'redshot' | Stop-Process -Force
@@ -83,6 +84,9 @@ Start-Sleep -Milliseconds 200
 Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Redshot'
 Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Redshot' -Recurse -Force
 Remove-Item -Path (Join-Path `$env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Redshot.lnk') -Force
+Set-ItemProperty -Path 'HKCU:\Control Panel\Keyboard' -Name 'PrintScreenKeyForSnippingEnabled' -Value 1 -Type DWord
+Remove-Item -Path '$configDir' -Recurse -Force
+Set-Location `$env:TEMP
 Remove-Item -Path '$InstallDir' -Recurse -Force
 Write-Host 'Redshot uninstalled cleanly.' -ForegroundColor Green
 "@ | Set-Content -Encoding UTF8 $UninstallScript
@@ -95,7 +99,7 @@ $sc = $wsh.CreateShortcut($shortcutPath)
 $sc.TargetPath = $ExePath
 $sc.WorkingDirectory = $InstallDir
 $sc.IconLocation = "$ExePath,0"
-$sc.Description = "Redshot - Native Blood + Vulkan Screenshot Editor"
+$sc.Description = "Redshot - Native Blood Screenshot & Annotation Editor"
 $sc.Save()
 
 $uninstReg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Redshot"
