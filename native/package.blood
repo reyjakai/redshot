@@ -13,6 +13,7 @@ Package {
                 "c/rs_ocr.c",
                 "c/rs_pin.c",
                 "c/rs_video.c",
+                "c/rs_wgc.c",
                 "c/rs_window.c"
             ]
             include_dirs: ["c"]
