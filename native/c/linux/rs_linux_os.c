@@ -381,6 +381,15 @@ static uint64_t mono_ms_linux(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
+int32_t rs_video_start_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h,
+                              int32_t fps, int32_t include_cursor,
+                              const uint8_t *out_path, size_t out_path_len,
+                              int32_t *out_method, size_t out_method_len) {
+    (void)hwnd;
+    if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
+    return rs_video_start(x, y, w, h, fps, include_cursor, out_path, out_path_len);
+}
+
 int32_t rs_video_start(int32_t x, int32_t y, int32_t w, int32_t h,
                        int32_t fps, int32_t include_cursor,
                        const uint8_t *out_path, size_t out_path_len) {

@@ -8,6 +8,7 @@
 // - Race-free HUD lifecycle (`hud_ready_ev` + `WDA_EXCLUDEFROMCAPTURE` border & Stop pill).
 
 #include "rs_native.h"
+#include "rs_wgc.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -85,6 +86,7 @@ typedef HRESULT (WINAPI *PFN_MFCreateSinkWriterFromURL)(LPCWSTR, IMFByteStream *
 
 // Shared memory layout between parent tray process and isolated `--video-worker` process
 typedef struct {
+    uint64_t      target_hwnd;
     int32_t       rx, ry, rw, rh;
     uint32_t      fps;
     int32_t       include_cursor;
@@ -95,6 +97,8 @@ typedef struct {
     wchar_t       stop_ev_name[128];
 
     volatile LONG init_ok;
+    volatile LONG init_err;
+    volatile LONG cap_method;
     volatile LONG running;
     volatile LONG frames_written;
     volatile LONG elapsed_ms;
@@ -113,6 +117,7 @@ typedef struct {
 
 // In-process recording state (also used inside the isolated worker process!)
 typedef struct {
+    uint64_t      target_hwnd;
     int32_t       rx, ry, rw, rh;
     uint32_t      enc_w, enc_h;
     uint32_t      fps;
@@ -126,6 +131,8 @@ typedef struct {
     volatile LONG stop_req;
     volatile LONG init_done;
     volatile LONG init_ok;
+    volatile LONG init_err;
+    volatile LONG cap_method;
     HANDLE        init_ev;
     HANDLE        hud_ready_ev;
     HANDLE        rec_thread;
@@ -198,17 +205,17 @@ static uint8_t rec_hdr_to_srgb(float c) {
 
 // Fast top-down BGRA32 -> NV12 (BT.709 limited range, 2x2 block chroma averaging).
 // Feeds NVENC's native NV12 surface directly (skips MF CPU CColorConvertDMO & cuts buffer size by 62.5%!).
-static void bgra_topdown_to_nv12(const uint8_t *bgra, uint32_t w, uint32_t h, uint8_t *nv12) {
+static void bgra_topdown_to_nv12(const uint8_t * __restrict bgra, uint32_t w, uint32_t h, uint8_t * __restrict nv12) {
     const size_t stride = (size_t)w * 4;
-    uint8_t *y_plane  = nv12;
-    uint8_t *uv_plane = nv12 + (size_t)w * (size_t)h;
+    uint8_t * __restrict y_plane  = nv12;
+    uint8_t * __restrict uv_plane = nv12 + (size_t)w * (size_t)h;
 
     for (uint32_t y = 0; y < h; y += 2) {
-        const uint8_t *s0 = bgra + (size_t)y * stride;
-        const uint8_t *s1 = s0 + stride;
-        uint8_t *dy0 = y_plane + (size_t)y * (size_t)w;
-        uint8_t *dy1 = dy0 + (size_t)w;
-        uint8_t *duv = uv_plane + (size_t)(y >> 1) * (size_t)w;
+        const uint8_t * __restrict s0 = bgra + (size_t)y * stride;
+        const uint8_t * __restrict s1 = s0 + stride;
+        uint8_t * __restrict dy0 = y_plane + (size_t)y * (size_t)w;
+        uint8_t * __restrict dy1 = dy0 + (size_t)w;
+        uint8_t * __restrict duv = uv_plane + (size_t)(y >> 1) * (size_t)w;
 
         for (uint32_t x = 0; x < w; x += 2) {
             const uint8_t *p00 = s0 + (size_t)x * 4;
@@ -787,18 +794,105 @@ static DWORD WINAPI record_thread_proc(LPVOID arg) {
     }
     HGDIOBJ old_bmp = SelectObject(mem_dc, dib);
 
+    RsWgcSession *wgc_sess = NULL;
+    RsPrintWinCtx pw_ctx;
+    rs_printwin_ctx_init(&pw_ctx);
     DxgiCap dxgi;
-    int use_dxgi = dxgi_cap_init(&dxgi, g_rec.rx, g_rec.ry, g_rec.enc_w, g_rec.enc_h);
+    ZeroMemory(&dxgi, sizeof(dxgi));
+
+    int active_method = RS_CAP_METHOD_SCREEN;
+    int has_frame0 = 0;
+    int use_dxgi = 0;
+    HWND target_hwnd = (HWND)(uintptr_t)g_rec.target_hwnd;
+
+    // Clamped screen sub-rect (only used if active_method == RS_CAP_METHOD_SCREEN)
+    int scr_rx = g_rec.rx, scr_ry = g_rec.ry;
+    int scr_dst_ox = 0, scr_dst_oy = 0;
+    int scr_copy_w = (int)g_rec.enc_w, scr_copy_h = (int)g_rec.enc_h;
+
+    if (target_hwnd != NULL) {
+        if (!IsWindow(target_hwnd) || IsIconic(target_hwnd)) {
+            InterlockedExchange(&g_rec.init_err, RS_WIN_ERR_MINIMIZED);
+            if (g_rec.ext_shm) InterlockedExchange(&g_rec.ext_shm->init_err, RS_WIN_ERR_MINIMIZED);
+            free(clean_bgra);
+            free(nv12_cache);
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(dib);
+            DeleteDC(mem_dc);
+            ReleaseDC(NULL, scr_dc);
+            writer->lpVtbl->Release(writer);
+            goto fail_init;
+        }
+
+        // 1. Primary: Windows.Graphics.Capture (CreateForWindow, borderless if allowed, HDR-aware)
+        // Prefer Hardware GPU for 60 fps streaming (2.5ms/frame readback vs 9.5ms on WARP)
+        int ww = 0, wh = 0, whdr = 0;
+        if (rs_wgc_session_open(&wgc_sess, target_hwnd, g_rec.include_cursor, 2, 0, &ww, &wh, &whdr) && wgc_sess) {
+            if (rs_wgc_session_grab_bgra(wgc_sess, clean_bgra, (int)g_rec.enc_w, (int)g_rec.enc_h, 500) == 1) {
+                active_method = RS_CAP_METHOD_WGC;
+                has_frame0 = 1;
+            } else {
+                rs_wgc_session_close(wgc_sess);
+                wgc_sess = NULL;
+            }
+        }
+
+        // 2. Fallback: PrintWindow with PW_RENDERFULLCONTENT
+        if (!has_frame0) {
+            if (rs_printwin_ctx_grab_bgra(&pw_ctx, target_hwnd, clean_bgra, (int)g_rec.enc_w, (int)g_rec.enc_h)) {
+                active_method = RS_CAP_METHOD_PRINTWINDOW;
+                has_frame0 = 1;
+            }
+        }
+
+        // 3. Final fallback: Screen-rect copy (clamped to virtual desktop)
+        if (!has_frame0) {
+            active_method = RS_CAP_METHOD_SCREEN;
+            int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            int x0 = g_rec.rx < vx ? vx : g_rec.rx;
+            int y0 = g_rec.ry < vy ? vy : g_rec.ry;
+            int x1 = (g_rec.rx + (int)g_rec.enc_w) > vr ? vr : (g_rec.rx + (int)g_rec.enc_w);
+            int y1 = (g_rec.ry + (int)g_rec.enc_h) > vb ? vb : (g_rec.ry + (int)g_rec.enc_h);
+            scr_rx = x0; scr_ry = y0;
+            scr_dst_ox = x0 - g_rec.rx;
+            scr_dst_oy = y0 - g_rec.ry;
+            scr_copy_w = x1 - x0;
+            scr_copy_h = y1 - y0;
+            if (scr_copy_w < 16 || scr_copy_h < 16) {
+                rs_printwin_ctx_close(&pw_ctx);
+                free(clean_bgra);
+                free(nv12_cache);
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(dib);
+                DeleteDC(mem_dc);
+                ReleaseDC(NULL, scr_dc);
+                writer->lpVtbl->Release(writer);
+                goto fail_init;
+            }
+            if (scr_dst_ox == 0 && scr_dst_oy == 0 &&
+                scr_copy_w == (int)g_rec.enc_w && scr_copy_h == (int)g_rec.enc_h) {
+                use_dxgi = dxgi_cap_init(&dxgi, scr_rx, scr_ry, g_rec.enc_w, g_rec.enc_h);
+            }
+        }
+    } else {
+        active_method = RS_CAP_METHOD_SCREEN;
+        use_dxgi = dxgi_cap_init(&dxgi, g_rec.rx, g_rec.ry, g_rec.enc_w, g_rec.enc_h);
+    }
 
     LARGE_INTEGER fq;
     QueryPerformanceFrequency(&fq);
     g_rec.qpc_freq = (uint64_t)fq.QuadPart;
     g_rec.qpc_start = qpc_now();
+    InterlockedExchange(&g_rec.cap_method, active_method);
     InterlockedExchange(&g_rec.frames_written, 0);
     InterlockedExchange(&g_rec.running, 1);
     InterlockedExchange(&g_rec.init_ok, 1);
     InterlockedExchange(&g_rec.init_done, 1);
     if (g_rec.ext_shm) {
+        InterlockedExchange(&g_rec.ext_shm->cap_method, active_method);
         InterlockedExchange(&g_rec.ext_shm->running, 1);
         InterlockedExchange(&g_rec.ext_shm->init_ok, 1);
     }
@@ -826,10 +920,15 @@ static DWORD WINAPI record_thread_proc(LPVOID arg) {
         }
 
         double target_ms = (double)frame_idx * frame_ms;
-        if (elapsed_ms + 1.5 < target_ms) {
-            DWORD wait_ms = (DWORD)(target_ms - elapsed_ms);
-            if (wait_ms > 20) wait_ms = 20;
-            Sleep(wait_ms);
+        if (elapsed_ms + 0.15 < target_ms) {
+            double rem = target_ms - elapsed_ms;
+            if (rem > 2.5) {
+                DWORD wait_ms = (DWORD)(rem - 1.5);
+                if (wait_ms > 20) wait_ms = 20;
+                if (wait_ms > 0) Sleep(wait_ms);
+            } else {
+                SwitchToThread();
+            }
             continue;
         }
         // Prevent frame bursts after a stall: fast-forward frame_idx if we fell >2 frames behind
@@ -839,37 +938,107 @@ static DWORD WINAPI record_thread_proc(LPVOID arg) {
 
         int pixels_changed = 0;
         int captured = 0;
-        if (use_dxgi) {
-            int gr = dxgi_cap_grab_topdown(&dxgi, clean_bgra, g_rec.enc_w, g_rec.enc_h);
-            if (gr == 1) {
+        int use_gdi_cursor = g_rec.include_cursor;
+        int cur_orig_x = g_rec.rx, cur_orig_y = g_rec.ry;
+
+        if (active_method == RS_CAP_METHOD_WGC) {
+            // WGC natively captures/hides cursor via IsCursorCaptureEnabled!
+            use_gdi_cursor = 0;
+            if (has_frame0) {
+                has_frame0 = 0;
                 captured = 1;
                 pixels_changed = 1;
-            } else if (gr == 0) {
-                captured = 1;
-                pixels_changed = 0; // Static desktop frame: clean_bgra is already up to date!
-            } else if (gr == 2) {
-                // Static Frame-0 timeout: seed clean_bgra ONCE via BitBlt and KEEP DXGI active!
-                BitBlt(mem_dc, 0, 0, (int)g_rec.enc_w, (int)g_rec.enc_h, scr_dc, g_rec.rx, g_rec.ry, SRCCOPY | CAPTUREBLT);
-                GdiFlush();
-                memcpy(clean_bgra, dib_bits, bgra_bytes);
-                dxgi.has_frame = 1;
-                captured = 1;
-                pixels_changed = 1;
-            } else {
-                use_dxgi = 0;
+            } else if (wgc_sess) {
+                int gr = rs_wgc_session_grab_bgra(wgc_sess, clean_bgra, (int)g_rec.enc_w, (int)g_rec.enc_h, 0);
+                if (gr == 1) {
+                    captured = 1;
+                    pixels_changed = 1;
+                } else if (gr == 0) {
+                    captured = 1;
+                    pixels_changed = 0; // Static window: reuse NV12 cache with zero GPU/CPU work!
+                } else {
+                    if (!IsWindow(target_hwnd)) {
+                        break;
+                    }
+                    if (IsIconic(target_hwnd)) {
+                        // Window minimized mid-recording: hold last good frame instead of black
+                        captured = 1;
+                        pixels_changed = 0;
+                    } else {
+                        // WGC session lost: fall back cleanly to PrintWindow
+                        rs_wgc_session_close(wgc_sess);
+                        wgc_sess = NULL;
+                        active_method = RS_CAP_METHOD_PRINTWINDOW;
+                    }
+                }
             }
         }
+
+        if (!captured && active_method == RS_CAP_METHOD_PRINTWINDOW) {
+            if (has_frame0) {
+                has_frame0 = 0;
+                captured = 1;
+                pixels_changed = 1;
+            } else if (target_hwnd && IsWindow(target_hwnd) && !IsIconic(target_hwnd)) {
+                RECT ext;
+                if (rs_get_window_frame_rect(target_hwnd, &ext, NULL)) {
+                    cur_orig_x = ext.left;
+                    cur_orig_y = ext.top;
+                }
+                if (rs_printwin_ctx_grab_bgra(&pw_ctx, target_hwnd, clean_bgra, (int)g_rec.enc_w, (int)g_rec.enc_h)) {
+                    captured = 1;
+                    pixels_changed = 1;
+                }
+            } else if (target_hwnd && !IsWindow(target_hwnd)) {
+                break;
+            } else {
+                // Minimized mid-recording: hold last good frame
+                captured = 1;
+                pixels_changed = 0;
+            }
+        }
+
         if (!captured) {
-            BitBlt(mem_dc, 0, 0, (int)g_rec.enc_w, (int)g_rec.enc_h, scr_dc, g_rec.rx, g_rec.ry, SRCCOPY | CAPTUREBLT);
-            GdiFlush();
-            memcpy(clean_bgra, dib_bits, bgra_bytes);
-            pixels_changed = 1;
+            if (use_dxgi) {
+                int gr = dxgi_cap_grab_topdown(&dxgi, clean_bgra, g_rec.enc_w, g_rec.enc_h);
+                if (gr == 1) {
+                    captured = 1;
+                    pixels_changed = 1;
+                } else if (gr == 0) {
+                    captured = 1;
+                    pixels_changed = 0; // Static desktop frame: clean_bgra is already up to date!
+                } else if (gr == 2) {
+                    // Static Frame-0 timeout: seed clean_bgra ONCE via BitBlt and KEEP DXGI active!
+                    BitBlt(mem_dc, 0, 0, (int)g_rec.enc_w, (int)g_rec.enc_h, scr_dc, g_rec.rx, g_rec.ry, SRCCOPY | CAPTUREBLT);
+                    GdiFlush();
+                    memcpy(clean_bgra, dib_bits, bgra_bytes);
+                    dxgi.has_frame = 1;
+                    captured = 1;
+                    pixels_changed = 1;
+                } else {
+                    use_dxgi = 0;
+                }
+            }
+            if (!captured) {
+                if (scr_dst_ox != 0 || scr_dst_oy != 0 ||
+                    scr_copy_w != (int)g_rec.enc_w || scr_copy_h != (int)g_rec.enc_h) {
+                    memset(dib_bits, 0, bgra_bytes);
+                    BitBlt(mem_dc, scr_dst_ox, scr_dst_oy, scr_copy_w, scr_copy_h,
+                           scr_dc, scr_rx, scr_ry, SRCCOPY | CAPTUREBLT);
+                } else {
+                    BitBlt(mem_dc, 0, 0, (int)g_rec.enc_w, (int)g_rec.enc_h,
+                           scr_dc, g_rec.rx, g_rec.ry, SRCCOPY | CAPTUREBLT);
+                }
+                GdiFlush();
+                memcpy(clean_bgra, dib_bits, bgra_bytes);
+                pixels_changed = 1;
+            }
         }
 
         int cur_vis = 0, cur_x = -99999, cur_y = -99999;
         HCURSOR hcur = NULL;
-        if (g_rec.include_cursor) {
-            cur_vis = rec_get_cursor_state(g_rec.rx, g_rec.ry, (int)g_rec.enc_w, (int)g_rec.enc_h, &cur_x, &cur_y, &hcur);
+        if (use_gdi_cursor) {
+            cur_vis = rec_get_cursor_state(cur_orig_x, cur_orig_y, (int)g_rec.enc_w, (int)g_rec.enc_h, &cur_x, &cur_y, &hcur);
         }
         int cur_changed = (cur_vis != last_cur_vis) || (cur_vis && (cur_x != last_cur_x || cur_y != last_cur_y || hcur != last_hcur));
 
@@ -932,6 +1101,8 @@ static DWORD WINAPI record_thread_proc(LPVOID arg) {
     writer->lpVtbl->Finalize(writer);
     writer->lpVtbl->Release(writer);
 
+    if (wgc_sess) rs_wgc_session_close(wgc_sess);
+    rs_printwin_ctx_close(&pw_ctx);
     dxgi_cap_close(&dxgi);
     free(clean_bgra);
     free(nv12_cache);
@@ -961,14 +1132,17 @@ fail_init:
 // ============================================================================
 // In-Process Start / Stop (also invoked directly inside `--video-worker`)
 // ============================================================================
-static int32_t start_in_process(int32_t x, int32_t y, int32_t w, int32_t h, int32_t fps, int32_t include_cursor,
-                                int32_t show_hud, const wchar_t *wpath, RecShm *ext_shm, HANDLE ext_init_ev, HANDLE ext_stop_ev) {
+static int32_t start_in_process(uint64_t target_hwnd, int32_t x, int32_t y, int32_t w, int32_t h,
+                                int32_t fps, int32_t include_cursor, int32_t show_hud,
+                                const wchar_t *wpath, RecShm *ext_shm, HANDLE ext_init_ev, HANDLE ext_stop_ev,
+                                int32_t *out_method) {
     if (InterlockedCompareExchange(&g_rec.running, 0, 0) != 0) return 0;
     uint32_t ew = (uint32_t)w & ~1u;
     uint32_t eh = (uint32_t)h & ~1u;
     if (ew < 16 || eh < 16 || !wpath || !wpath[0]) return 0;
 
     ZeroMemory(&g_rec, sizeof(g_rec));
+    g_rec.target_hwnd = target_hwnd;
     g_rec.rx = x; g_rec.ry = y; g_rec.rw = w; g_rec.rh = h;
     g_rec.enc_w = ew; g_rec.enc_h = eh;
     g_rec.fps = (fps >= 15 && fps <= 60) ? (uint32_t)fps : 30u;
@@ -995,10 +1169,15 @@ static int32_t start_in_process(int32_t x, int32_t y, int32_t w, int32_t h, int3
     }
 
     if (!InterlockedCompareExchange(&g_rec.init_ok, 0, 0)) {
+        LONG err = InterlockedCompareExchange(&g_rec.init_err, 0, 0);
         WaitForSingleObject(g_rec.rec_thread, 2000);
         CloseHandle(g_rec.rec_thread);
         g_rec.rec_thread = NULL;
-        return 0;
+        return (err == RS_WIN_ERR_MINIMIZED) ? RS_WIN_ERR_MINIMIZED : 0;
+    }
+
+    if (out_method) {
+        *out_method = (int32_t)InterlockedCompareExchange(&g_rec.cap_method, 0, 0);
     }
 
     if (g_rec.show_hud) {
@@ -1081,9 +1260,10 @@ int32_t rs_video_run_worker(const uint8_t *shm_name, size_t shm_name_len) {
         return 0;
     }
 
-    int32_t started = start_in_process(shm->rx, shm->ry, shm->rw, shm->rh, (int32_t)shm->fps,
-                                       shm->include_cursor, shm->show_hud, shm->out_path, shm, h_init, h_stop);
-    if (started) {
+    int32_t started = start_in_process(shm->target_hwnd, shm->rx, shm->ry, shm->rw, shm->rh,
+                                       (int32_t)shm->fps, shm->include_cursor, shm->show_hud,
+                                       shm->out_path, shm, h_init, h_stop, NULL);
+    if (started == 1) {
         // Wait until parent signals h_stop OR HUD Stop clicked OR record thread exits
         HANDLE waits[2] = { h_stop, g_rec.rec_thread };
         WaitForMultipleObjects(2, waits, FALSE, INFINITE);
@@ -1097,24 +1277,42 @@ int32_t rs_video_run_worker(const uint8_t *shm_name, size_t shm_name_len) {
     CloseHandle(h_stop);
     UnmapViewOfFile(shm);
     CloseHandle(h_shm);
-    return started;
+    return (started == 1) ? 1 : 0;
 }
 
-int32_t rs_video_start(int32_t x, int32_t y, int32_t w, int32_t h, int32_t fps, int32_t include_cursor,
-                       const uint8_t *out_path, size_t out_path_len) {
-    if (!out_path || out_path_len == 0 || w < 16 || h < 16) return 0;
+static int32_t video_start_internal(uint64_t hwnd_u64, int32_t x, int32_t y, int32_t w, int32_t h,
+                                    int32_t fps, int32_t include_cursor,
+                                    const uint8_t *out_path, size_t out_path_len,
+                                    int32_t *out_method, size_t out_method_len) {
+    if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
+    if (!out_path || out_path_len == 0) return 0;
 
-    // Clamp to virtual desktop bounds so maximized window borders stay on-monitor for DXGI crop
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    int rx0 = x < vx ? vx : x;
-    int ry0 = y < vy ? vy : y;
-    int rx1 = (x + w) > vr ? vr : (x + w);
-    int ry1 = (y + h) > vb ? vb : (y + h);
-    x = rx0; y = ry0; w = rx1 - rx0; h = ry1 - ry0;
-    if (w < 16 || h < 16) return 0;
+    if (hwnd_u64 != 0) {
+        HWND hwnd = (HWND)(uintptr_t)hwnd_u64;
+        if (!IsWindow(hwnd)) return 0;
+        if (IsIconic(hwnd)) return RS_WIN_ERR_MINIMIZED;
+        RECT ext;
+        if (rs_get_window_frame_rect(hwnd, &ext, NULL)) {
+            x = ext.left;
+            y = ext.top;
+            w = ext.right - ext.left;
+            h = ext.bottom - ext.top;
+        }
+        if (w < 16 || h < 16) return 0;
+    } else {
+        if (w < 16 || h < 16) return 0;
+        // Clamp screen-rect recording to virtual desktop bounds for DXGI crop
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        int rx0 = x < vx ? vx : x;
+        int ry0 = y < vy ? vy : y;
+        int rx1 = (x + w) > vr ? vr : (x + w);
+        int ry1 = (y + h) > vb ? vb : (y + h);
+        x = rx0; y = ry0; w = rx1 - rx0; h = ry1 - ry0;
+        if (w < 16 || h < 16) return 0;
+    }
 
     uint32_t ew = (uint32_t)w & ~1u;
     uint32_t eh = (uint32_t)h & ~1u;
@@ -1148,6 +1346,7 @@ int32_t rs_video_start(int32_t x, int32_t y, int32_t w, int32_t h, int32_t fps, 
         g_wp.h_stop_ev = CreateEventW(NULL, TRUE, FALSE, stop_name);
         if (!g_wp.h_init_ev || !g_wp.h_stop_ev) { wp_cleanup(); return 0; }
 
+        g_wp.shm->target_hwnd = hwnd_u64;
         g_wp.shm->rx = x; g_wp.shm->ry = y; g_wp.shm->rw = w; g_wp.shm->rh = h;
         g_wp.shm->fps = (fps >= 15 && fps <= 60) ? (uint32_t)fps : 30u;
         g_wp.shm->include_cursor = include_cursor;
@@ -1179,15 +1378,35 @@ int32_t rs_video_start(int32_t x, int32_t y, int32_t w, int32_t h, int32_t fps, 
         HANDLE waits[2] = { g_wp.h_init_ev, g_wp.h_proc };
         WaitForMultipleObjects(2, waits, FALSE, 8000);
         if (!InterlockedCompareExchange(&g_wp.shm->init_ok, 0, 0)) {
+            LONG err = InterlockedCompareExchange(&g_wp.shm->init_err, 0, 0);
             SetEvent(g_wp.h_stop_ev);
             WaitForSingleObject(g_wp.h_proc, 3000);
             wp_cleanup();
-            return 0;
+            return (err == RS_WIN_ERR_MINIMIZED) ? RS_WIN_ERR_MINIMIZED : 0;
+        }
+        if (out_method && out_method_len >= 1) {
+            out_method[0] = (int32_t)InterlockedCompareExchange(&g_wp.shm->cap_method, 0, 0);
         }
         return 1;
     }
 
-    return start_in_process(x, y, w, h, fps, include_cursor, show_hud, wpath, NULL, NULL, NULL);
+    int32_t m = RS_CAP_METHOD_SCREEN;
+    int32_t r = start_in_process(hwnd_u64, x, y, w, h, fps, include_cursor, show_hud, wpath, NULL, NULL, NULL, &m);
+    if (r == 1 && out_method && out_method_len >= 1) out_method[0] = m;
+    return r;
+}
+
+int32_t rs_video_start(int32_t x, int32_t y, int32_t w, int32_t h, int32_t fps, int32_t include_cursor,
+                       const uint8_t *out_path, size_t out_path_len) {
+    int32_t m = RS_CAP_METHOD_SCREEN;
+    return video_start_internal(0, x, y, w, h, fps, include_cursor, out_path, out_path_len, &m, 1) == 1 ? 1 : 0;
+}
+
+int32_t rs_video_start_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h,
+                              int32_t fps, int32_t include_cursor,
+                              const uint8_t *out_path, size_t out_path_len,
+                              int32_t *out_method, size_t out_method_len) {
+    return video_start_internal(hwnd, x, y, w, h, fps, include_cursor, out_path, out_path_len, out_method, out_method_len);
 }
 
 int32_t rs_video_stop(uint32_t *out_stats, size_t out_stats_len) {

@@ -1,0 +1,98 @@
+namespace redshot_native
+
+// ============================================================================
+// Native FFI Unit Tests: Fast Multi-Threaded PNG Encoder & Capture Helpers
+// ============================================================================
+
+priv fn assert_png_roundtrip_exact(tag: str, w: u32, h: u32, rgba: [u8]) needs {
+    RedshotSys,
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let tmp_dir: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+    let out_p: str = redshot_core.join_path(tmp_dir, "redshot_native_test_${tag}.png")
+    assert(save_rgba_png_fast(out_p, w, h, rgba))
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(out_p)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _: bool = try { std.sys.Fs.remove(out_p)?; true } catch { std.sys.IoError { .. } => false }
+    assert(raw_opt is .Some(_))
+    if raw_opt is .Some(raw) {
+        let dec = redshot_core.decode_image_to_rgba(raw.view_of())
+        assert(dec is .Some(_))
+        if dec is .Some((dw, dh, out_px)) {
+            assert(dw == w && dh == h)
+            let total: u64 = w.to_u64() * h.to_u64() * 4u64
+            assert(out_px.len() == total)
+            let i: u64 = 0u64
+            while i < total {
+                assert(out_px[i] == rgba[i])
+                assert(out_px[i + 1u64] == rgba[i + 1u64])
+                assert(out_px[i + 2u64] == rgba[i + 2u64])
+                assert(out_px[i + 3u64] == 255u8)
+                i += 4u64
+            }
+        }
+    }
+}
+
+test "capture method names match cli contract" {
+    assert(capture_method_name(CAP_METHOD_WGC) == "wgc")
+    assert(capture_method_name(CAP_METHOD_PRINTWINDOW) == "printwindow")
+    assert(capture_method_name(CAP_METHOD_SCREEN) == "screen")
+}
+
+test "fast parallel png encoder lossless roundtrip across ui noise and 1x1" {
+    provide { std.sys.Host, RedshotSys } {
+        // 1. 1x1 edge case
+        let one: Vec<u8> = [42u8, 137u8, 251u8, 255u8]
+        assert_png_roundtrip_exact("1x1", 1u32, 1u32, one.view_of())
+
+        // 2. 400x320 (128k px >= 120k multi-thread threshold) smooth UI + runs + stripes
+        let w: u32 = 400u32
+        let h: u32 = 320u32
+        let ui: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+        let y: u32 = 0u32
+        while y < h {
+            let x: u32 = 0u32
+            while x < w {
+                if y < 80u32 {
+                    ui.push(24u8)
+                    ui.push(26u8)
+                    ui.push(32u8)
+                } else if ((x / 16u32) + (y / 16u32)) % 2u32 == 0u32 {
+                    ui.push((x % 256u32).to_u8())
+                    ui.push((y % 256u32).to_u8())
+                    ui.push(((x + y) % 256u32).to_u8())
+                } else {
+                    ui.push(240u8)
+                    ui.push(48u8)
+                    ui.push(80u8)
+                }
+                ui.push(255u8)
+                x += 1u32
+            }
+            y += 1u32
+        }
+        assert_png_roundtrip_exact("ui400x320", w, h, ui.view_of())
+
+        // 3. 400x320 high-entropy noise (triggers RFC 1951 stored-block fallback across chunks!)
+        let noise: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+        let seed: u32 = 0x12345678u32
+        let n_px: u64 = w.to_u64() * h.to_u64()
+        let k: u64 = 0u64
+        while k < n_px {
+            seed = seed ^ (seed << 13u32)
+            seed = seed ^ (seed >> 17u32)
+            seed = seed ^ (seed << 5u32)
+            noise.push((seed & 0xFFu32).to_u8())
+            noise.push(((seed >> 8u32) & 0xFFu32).to_u8())
+            noise.push(((seed >> 16u32) & 0xFFu32).to_u8())
+            noise.push(255u8)
+            k += 1u64
+        }
+        assert_png_roundtrip_exact("noise400x320", w, h, noise.view_of())
+    }
+}

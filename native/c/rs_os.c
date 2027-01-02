@@ -97,15 +97,22 @@ static wchar_t *utf8_to_wide_alloc(const uint8_t *src, size_t len) {
 
 void rs_os_attach_console(void) {
     // Allow GUI subsystem redshot.exe to print CLI output in terminals while preserving piped stdout/stderr!
+    HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD to = (ho && ho != INVALID_HANDLE_VALUE) ? GetFileType(ho) : FILE_TYPE_UNKNOWN;
+    HANDLE he = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD te = (he && he != INVALID_HANDLE_VALUE) ? GetFileType(he) : FILE_TYPE_UNKNOWN;
+    if ((to == FILE_TYPE_PIPE || to == FILE_TYPE_DISK) && (te == FILE_TYPE_PIPE || te == FILE_TYPE_DISK)) {
+        return;
+    }
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
         FILE *fp = NULL;
-        HANDLE ho = GetStdHandle(STD_OUTPUT_HANDLE);
-        DWORD to = (ho && ho != INVALID_HANDLE_VALUE) ? GetFileType(ho) : FILE_TYPE_UNKNOWN;
+        ho = GetStdHandle(STD_OUTPUT_HANDLE);
+        to = (ho && ho != INVALID_HANDLE_VALUE) ? GetFileType(ho) : FILE_TYPE_UNKNOWN;
         if (to == FILE_TYPE_CHAR || to == FILE_TYPE_UNKNOWN) {
             freopen_s(&fp, "CONOUT$", "w", stdout);
         }
-        HANDLE he = GetStdHandle(STD_ERROR_HANDLE);
-        DWORD te = (he && he != INVALID_HANDLE_VALUE) ? GetFileType(he) : FILE_TYPE_UNKNOWN;
+        he = GetStdHandle(STD_ERROR_HANDLE);
+        te = (he && he != INVALID_HANDLE_VALUE) ? GetFileType(he) : FILE_TYPE_UNKNOWN;
         if (te == FILE_TYPE_CHAR || te == FILE_TYPE_UNKNOWN) {
             freopen_s(&fp, "CONOUT$", "w", stderr);
         }

@@ -12,7 +12,9 @@ Package {
                 "c/rs_os.c",
                 "c/rs_ocr.c",
                 "c/rs_pin.c",
+                "c/rs_png.c",
                 "c/rs_video.c",
+                "c/rs_wgc.c",
                 "c/rs_window.c"
             ]
             include_dirs: ["c"]
@@ -44,6 +46,7 @@ Package {
         }
         linux: Link {
             c_sources: [
+                "c/rs_png.c",
                 "c/linux/rs_linux_capture.c",
                 "c/linux/rs_linux_window.c",
                 "c/linux/rs_linux_os.c"

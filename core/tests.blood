@@ -465,3 +465,22 @@ test "cli rect and duration parsers handle multi-monitor coords decimals and inv
     assert(parse_duration_ms("0") is .None)
     assert(parse_duration_ms("abc") is .None)
 }
+
+test "owned image save writes valid png roundtrip" {
+    provide { std.sys.Host } {
+        let px: Vec<u8> = make_checker_rgba(16u32, 16u32)
+        let tmp_dir: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let out_p: str = join_path(tmp_dir, "redshot_unit_owned_test.png")
+        assert(save_image_file_owned(out_p, .Png, 92u32, 16u32, 16u32, move px))
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(out_p)?) } catch { std.sys.IoError { .. } => .None }
+        let _: bool = try { std.sys.Fs.remove(out_p)?; true } catch { std.sys.IoError { .. } => false }
+        assert(raw_opt is .Some(_))
+        if raw_opt is .Some(raw) {
+            let dec = decode_image_to_rgba(raw.view_of())
+            assert(dec is .Some(_))
+            if dec is .Some((dw, dh, _)) {
+                assert(dw == 16u32 && dh == 16u32)
+            }
+        }
+    }
+}

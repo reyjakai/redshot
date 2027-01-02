@@ -5,6 +5,8 @@
 // Zero background-thread races, zero stack-UAF, zero PostQuitMessage(0) pollution.
 
 #include "rs_native.h"
+#include "rs_wgc.h"
+#include "rs_png.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -25,10 +27,11 @@
 #endif
 
 typedef struct {
-    uint32_t w;
-    uint32_t h;
-    uint8_t *rgba;
-    char     title[256];
+    uint32_t     w;
+    uint32_t     h;
+    uint8_t     *rgba;
+    RsWgcMapped *wgc_mapped; // Zero-copy mapped WGC staging frame (converted straight into caller buf!)
+    char         title[256];
 } RsCaptureBuf;
 
 static double perf_now_ms(void) {
@@ -187,6 +190,8 @@ static uint8_t linear_hdr_to_srgb_u8(float c, float sdr_white_scale) {
 }
 
 static void patch_hdr_outputs_dxgi(uint8_t *dst_bgra, int vx, int vy, int vw, int vh) {
+    // 0.03 ms fast exit on SDR setups (avoids 13ms dxgi.dll + adapter enumeration!)
+    if (!rs_hdr_any_active_display()) return;
     static const IID kIID_IDXGIFactory2 =
         {0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
     static const IID kIID_IDXGIOutput6 =
@@ -393,16 +398,8 @@ static uint64_t make_capture_from_bgra_crop(const uint8_t *bgra, int full_w, int
     uint8_t *rgba = (uint8_t *)malloc(npx * 4);
     if (rgba == NULL) return 0;
 
-    for (int y = 0; y < rh; y++) {
-        const uint8_t *src = bgra + ((size_t)(ry + y) * (size_t)full_w + (size_t)rx) * 4;
-        uint8_t *dst = rgba + ((size_t)y * (size_t)rw) * 4;
-        for (int x = 0; x < rw; x++) {
-            dst[x * 4 + 0] = src[x * 4 + 2];
-            dst[x * 4 + 1] = src[x * 4 + 1];
-            dst[x * 4 + 2] = src[x * 4 + 0];
-            dst[x * 4 + 3] = 255;
-        }
-    }
+    const uint8_t *src_start = bgra + ((size_t)ry * (size_t)full_w + (size_t)rx) * 4;
+    rs_bgra_to_rgba_rows(src_start, (size_t)full_w * 4, rgba, rw, rh);
     return rs_cap_create_from_rgba((uint32_t)rw, (uint32_t)rh, rgba, title);
 }
 
@@ -895,31 +892,100 @@ int32_t rs_bench_region_overlay(double *out_ms, size_t out_len) {
     return 0;
 }
 
-uint64_t rs_capture_active_window(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len) {
-    HWND fg = GetForegroundWindow();
-    if (fg == NULL) return rs_capture_fullscreen(include_cursor, out_rect, out_rect_len);
-    RECT r;
-    if (FAILED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r)))) {
-        if (!GetWindowRect(fg, &r)) return rs_capture_fullscreen(include_cursor, out_rect, out_rect_len);
+uint64_t rs_capture_window_hwnd(uint64_t hwnd_u64, int32_t include_cursor,
+                                int32_t *out_rect, size_t out_rect_len,
+                                int32_t *out_method, size_t out_method_len) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_u64;
+    if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
+    if (hwnd == NULL || !IsWindow(hwnd)) return 0;
+    if (IsIconic(hwnd)) {
+        if (out_method && out_method_len >= 1) out_method[0] = RS_WIN_ERR_MINIMIZED;
+        return 0;
     }
-    int rw = r.right - r.left, rh = r.bottom - r.top;
-    if (rw <= 4 || rh <= 4) return rs_capture_fullscreen(include_cursor, out_rect, out_rect_len);
 
-    uint8_t *bgra = NULL;
-    HBITMAP dib = capture_screen_dib(r.left, r.top, rw, rh, include_cursor, &bgra);
-    if (dib == NULL) return 0;
+    RECT ext, wr;
+    if (!rs_get_window_frame_rect(hwnd, &ext, &wr)) return 0;
 
     wchar_t wt[256] = L"";
-    GetWindowTextW(fg, wt, 256);
+    GetWindowTextW(hwnd, wt, 256);
     char title[256];
     wide_to_utf8_fixed(wt, title, sizeof(title));
 
+    uint8_t *rgba = NULL;
+    uint32_t cw = 0, ch = 0;
+
+    // 1. Primary: Windows.Graphics.Capture (zero-copy mapped staging -> caller RGBA buffer!)
+    RsWgcMapped *mapped = rs_wgc_capture_window_mapped(hwnd, include_cursor, &cw, &ch);
+    if (mapped && cw > 0 && ch > 0) {
+        RsCaptureBuf *cap = (RsCaptureBuf *)calloc(1, sizeof(RsCaptureBuf));
+        if (cap) {
+            cap->w = cw;
+            cap->h = ch;
+            cap->wgc_mapped = mapped;
+            strncpy(cap->title, title, sizeof(cap->title) - 1);
+            if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_WGC;
+            if (out_rect && out_rect_len >= 4) {
+                out_rect[0] = ext.left; out_rect[1] = ext.top;
+                out_rect[2] = (int32_t)cw; out_rect[3] = (int32_t)ch;
+            }
+            return (uint64_t)(uintptr_t)cap;
+        }
+        rs_wgc_mapped_free(mapped);
+    }
+
+    // 2. Fallback: PrintWindow with PW_RENDERFULLCONTENT
+    if (rs_printwindow_capture_window_rgba(hwnd, include_cursor, &rgba, &cw, &ch) && rgba && cw > 0 && ch > 0) {
+        if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_PRINTWINDOW;
+        if (out_rect && out_rect_len >= 4) {
+            out_rect[0] = ext.left; out_rect[1] = ext.top;
+            out_rect[2] = (int32_t)cw; out_rect[3] = (int32_t)ch;
+        }
+        return rs_cap_create_from_rgba(cw, ch, rgba, title);
+    }
+
+    // 3. Final fallback: Screen-rect copy (clamped to virtual desktop)
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    RECT cl = ext;
+    if (cl.left < vx) cl.left = vx;
+    if (cl.top < vy) cl.top = vy;
+    if (cl.right > vr) cl.right = vr;
+    if (cl.bottom > vb) cl.bottom = vb;
+    int rw = cl.right - cl.left;
+    int rh = cl.bottom - cl.top;
+    if (rw <= 4 || rh <= 4) return 0;
+
+    uint8_t *bgra = NULL;
+    HBITMAP dib = capture_screen_dib(cl.left, cl.top, rw, rh, include_cursor, &bgra);
+    if (dib == NULL) return 0;
+
     uint64_t h = make_capture_from_bgra_crop(bgra, rw, rh, 0, 0, rw, rh, title);
     DeleteObject(dib);
-    if (h != 0 && out_rect != NULL && out_rect_len >= 4) {
-        out_rect[0] = r.left; out_rect[1] = r.top; out_rect[2] = rw; out_rect[3] = rh;
+    if (h != 0) {
+        if (out_method && out_method_len >= 1) out_method[0] = RS_CAP_METHOD_SCREEN;
+        if (out_rect && out_rect_len >= 4) {
+            out_rect[0] = cl.left; out_rect[1] = cl.top; out_rect[2] = rw; out_rect[3] = rh;
+        }
     }
     return h;
+}
+
+uint64_t rs_capture_active_window(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len) {
+    HWND fg = GetForegroundWindow();
+    if (fg == NULL || IsIconic(fg)) return rs_capture_fullscreen(include_cursor, out_rect, out_rect_len);
+    RECT ext;
+    if (!rs_get_window_frame_rect(fg, &ext, NULL)) {
+        return rs_capture_fullscreen(include_cursor, out_rect, out_rect_len);
+    }
+    int rw = ext.right - ext.left, rh = ext.bottom - ext.top;
+    if (rw <= 4 || rh <= 4) return rs_capture_fullscreen(include_cursor, out_rect, out_rect_len);
+
+    int32_t method = RS_CAP_METHOD_SCREEN;
+    uint64_t h = rs_capture_window_hwnd((uint64_t)(uintptr_t)fg, include_cursor, out_rect, out_rect_len, &method, 1);
+    if (h != 0) return h;
+    return rs_capture_fullscreen(include_cursor, out_rect, out_rect_len);
 }
 
 uint64_t rs_capture_fullscreen(int32_t include_cursor, int32_t *out_rect, size_t out_rect_len) {
@@ -965,34 +1031,49 @@ static int wcs_contains_ci(const wchar_t *hay, const wchar_t *needle) {
     return 0;
 }
 
-static int get_clamped_win_rect(HWND hwnd, RECT *out_r) {
+static int get_window_unclamped_bounds(HWND hwnd, RECT *out_r) {
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return 0;
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked != 0) {
         return 0;
     }
     RECT r;
-    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r)))) {
-        if (!GetWindowRect(hwnd, &r)) return 0;
-    }
-    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vr = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int vb = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    if (r.left < vx) r.left = vx;
-    if (r.top < vy) r.top = vy;
-    if (r.right > vr) r.right = vr;
-    if (r.bottom > vb) r.bottom = vb;
+    if (!rs_get_window_frame_rect(hwnd, &r, NULL)) return 0;
     if ((r.right - r.left) < 32 || (r.bottom - r.top) < 32) return 0;
     *out_r = r;
     return 1;
 }
 
+static void get_process_name_utf8(DWORD pid, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (pid == 0) return;
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return;
+    wchar_t path[1024];
+    DWORD plen = 1024;
+    if (QueryFullProcessImageNameW(hp, 0, path, &plen) && plen > 0) {
+        const wchar_t *base = path;
+        for (DWORD i = 0; i < plen; i++) {
+            if (path[i] == L'\\' || path[i] == L'/') base = path + i + 1;
+        }
+        wide_to_utf8_fixed(base, dst, cap);
+        for (size_t i = 0; dst[i] != '\0'; i++) {
+            if (dst[i] == '\t' || dst[i] == '\r' || dst[i] == '\n') dst[i] = ' ';
+        }
+    }
+    CloseHandle(hp);
+}
+
 typedef struct {
     wchar_t query[256];
     int     found;
+    HWND    hwnd;
     RECT    rc;
     wchar_t title[256];
+    int     found_min;
+    HWND    min_hwnd;
+    wchar_t min_title[256];
 } FindWinCtx;
 
 static BOOL CALLBACK enum_find_win_cb(HWND hwnd, LPARAM lp) {
@@ -1001,19 +1082,35 @@ static BOOL CALLBACK enum_find_win_cb(HWND hwnd, LPARAM lp) {
     int tlen = GetWindowTextW(hwnd, wt, 256);
     if (tlen <= 0) return TRUE;
     if (!wcs_contains_ci(wt, ctx->query)) return TRUE;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+
+    if (IsIconic(hwnd)) {
+        if (!ctx->found_min) {
+            ctx->found_min = 1;
+            ctx->min_hwnd = hwnd;
+            wcsncpy(ctx->min_title, wt, 255);
+            ctx->min_title[255] = L'\0';
+        }
+        return TRUE; // Keep looking in case a non-minimized matching window also exists
+    }
+
     RECT r;
-    if (!get_clamped_win_rect(hwnd, &r)) return TRUE;
+    if (!get_window_unclamped_bounds(hwnd, &r)) return TRUE;
     ctx->found = 1;
+    ctx->hwnd = hwnd;
     ctx->rc = r;
     wcsncpy(ctx->title, wt, 255);
     ctx->title[255] = L'\0';
-    return FALSE; // Stop at top-most matching window in Z-order
+    return FALSE; // Stop at top-most non-minimized matching window in Z-order
 }
 
-int32_t rs_find_window_rect(const uint8_t *query_utf8, size_t query_len,
-                            int32_t *out_rect, size_t out_rect_len,
-                            uint8_t *out_title, size_t out_title_cap) {
+int32_t rs_find_window_target(const uint8_t *query_utf8, size_t query_len,
+                              int32_t *out_rect, size_t out_rect_len,
+                              uint64_t *out_hwnd, size_t out_hwnd_len,
+                              uint8_t *out_title, size_t out_title_cap) {
     if (!query_utf8 || query_len == 0 || !out_rect || out_rect_len < 4) return 0;
+    if (out_hwnd && out_hwnd_len >= 1) out_hwnd[0] = 0;
+
     FindWinCtx ctx;
     ZeroMemory(&ctx, sizeof(ctx));
     int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)query_utf8, (int)query_len, ctx.query, 255);
@@ -1021,24 +1118,57 @@ int32_t rs_find_window_rect(const uint8_t *query_utf8, size_t query_len,
     ctx.query[wn] = L'\0';
 
     EnumWindows(enum_find_win_cb, (LPARAM)&ctx);
-    if (!ctx.found) return 0;
-
-    out_rect[0] = ctx.rc.left;
-    out_rect[1] = ctx.rc.top;
-    out_rect[2] = ctx.rc.right - ctx.rc.left;
-    out_rect[3] = ctx.rc.bottom - ctx.rc.top;
-
-    if (out_title && out_title_cap > 0) {
-        int n = WideCharToMultiByte(CP_UTF8, 0, ctx.title, -1, (char *)out_title, (int)out_title_cap, NULL, NULL);
-        return (n > 1) ? (n - 1) : 1;
+    if (ctx.found) {
+        out_rect[0] = ctx.rc.left;
+        out_rect[1] = ctx.rc.top;
+        out_rect[2] = ctx.rc.right - ctx.rc.left;
+        out_rect[3] = ctx.rc.bottom - ctx.rc.top;
+        if (out_hwnd && out_hwnd_len >= 1) {
+            out_hwnd[0] = (uint64_t)(uintptr_t)ctx.hwnd;
+        }
+        if (out_title && out_title_cap > 0) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, ctx.title, -1, (char *)out_title, (int)out_title_cap, NULL, NULL);
+            return (n > 1) ? (n - 1) : 1;
+        }
+        return 1;
     }
-    return 1;
+
+    if (ctx.found_min) {
+        out_rect[0] = 0; out_rect[1] = 0; out_rect[2] = 0; out_rect[3] = 0;
+        if (out_hwnd && out_hwnd_len >= 1) {
+            out_hwnd[0] = (uint64_t)(uintptr_t)ctx.min_hwnd;
+        }
+        if (out_title && out_title_cap > 0) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, ctx.min_title, -1, (char *)out_title, (int)out_title_cap, NULL, NULL);
+            return (n > 1) ? -(n - 1) : -1;
+        }
+        return -1;
+    }
+    return 0;
 }
 
+int32_t rs_find_window_rect(const uint8_t *query_utf8, size_t query_len,
+                            int32_t *out_rect, size_t out_rect_len,
+                            uint8_t *out_title, size_t out_title_cap) {
+    uint64_t hwnd = 0;
+    int32_t r = rs_find_window_target(query_utf8, query_len, out_rect, out_rect_len, &hwnd, 1, out_title, out_title_cap);
+    return (r > 0) ? r : 0;
+}
+
+#define RS_MAX_LIST_DEDUPE 512
+
 typedef struct {
-    uint8_t *buf;
-    size_t   cap;
-    size_t   len;
+    int32_t x, y, w, h;
+    char    proc[128];
+    char    title[384];
+} SeenWinEntry;
+
+typedef struct {
+    uint8_t      *buf;
+    size_t        cap;
+    size_t        len;
+    SeenWinEntry *seen;
+    size_t        seen_count;
 } ListWinCtx;
 
 static BOOL CALLBACK enum_list_win_cb(HWND hwnd, LPARAM lp) {
@@ -1047,7 +1177,7 @@ static BOOL CALLBACK enum_list_win_cb(HWND hwnd, LPARAM lp) {
     int tlen = GetWindowTextW(hwnd, wt, 256);
     if (tlen <= 0) return TRUE;
     RECT r;
-    if (!get_clamped_win_rect(hwnd, &r)) return TRUE;
+    if (!get_window_unclamped_bounds(hwnd, &r)) return TRUE;
 
     char u8[384];
     int n = WideCharToMultiByte(CP_UTF8, 0, wt, -1, u8, sizeof(u8), NULL, NULL);
@@ -1056,9 +1186,39 @@ static BOOL CALLBACK enum_list_win_cb(HWND hwnd, LPARAM lp) {
         if (u8[i] == '\t' || u8[i] == '\r' || u8[i] == '\n') u8[i] = ' ';
     }
 
-    char line[512];
-    int ln = snprintf(line, sizeof(line), "%ld,%ld,%ld,%ld\t%s\n",
-                      (long)r.left, (long)r.top, (long)(r.right - r.left), (long)(r.bottom - r.top), u8);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    char proc[128];
+    get_process_name_utf8(pid, proc, sizeof(proc));
+
+    int32_t rx = (int32_t)r.left;
+    int32_t ry = (int32_t)r.top;
+    int32_t rw = (int32_t)(r.right - r.left);
+    int32_t rh = (int32_t)(r.bottom - r.top);
+
+    // Dedupe identical (title, process, x, y, w, h) entries, keeping topmost in Z-order
+    if (ctx->seen) {
+        for (size_t i = 0; i < ctx->seen_count; i++) {
+            const SeenWinEntry *e = &ctx->seen[i];
+            if (e->x == rx && e->y == ry && e->w == rw && e->h == rh &&
+                strcmp(e->proc, proc) == 0 && strcmp(e->title, u8) == 0) {
+                return TRUE;
+            }
+        }
+        if (ctx->seen_count < RS_MAX_LIST_DEDUPE) {
+            SeenWinEntry *dst = &ctx->seen[ctx->seen_count++];
+            dst->x = rx; dst->y = ry; dst->w = rw; dst->h = rh;
+            strncpy(dst->proc, proc, sizeof(dst->proc) - 1);
+            dst->proc[sizeof(dst->proc) - 1] = '\0';
+            strncpy(dst->title, u8, sizeof(dst->title) - 1);
+            dst->title[sizeof(dst->title) - 1] = '\0';
+        }
+    }
+
+    char line[640];
+    int ln = snprintf(line, sizeof(line), "%ld,%ld,%ld,%ld\t%lu\t%s\t%s\n",
+                      (long)rx, (long)ry, (long)rw, (long)rh,
+                      (unsigned long)pid, proc, u8);
     if (ln > 0 && ctx->len + (size_t)ln < ctx->cap) {
         memcpy(ctx->buf + ctx->len, line, (size_t)ln);
         ctx->len += (size_t)ln;
@@ -1072,7 +1232,10 @@ int32_t rs_list_windows(uint8_t *out_buf, size_t out_cap) {
     ctx.buf = out_buf;
     ctx.cap = out_cap;
     ctx.len = 0;
+    ctx.seen = (SeenWinEntry *)calloc(RS_MAX_LIST_DEDUPE, sizeof(SeenWinEntry));
+    ctx.seen_count = 0;
     EnumWindows(enum_list_win_cb, (LPARAM)&ctx);
+    free(ctx.seen);
     return (int32_t)ctx.len;
 }
 
@@ -1095,16 +1258,34 @@ int32_t rs_cap_get_title(uint64_t handle, uint8_t *out_buf, size_t out_len) {
 
 uint64_t rs_cap_copy_rgba(uint64_t handle, uint8_t *out_buf, size_t out_len) {
     RsCaptureBuf *cap = (RsCaptureBuf *)(uintptr_t)handle;
-    if (cap == NULL || cap->rgba == NULL || out_buf == NULL) return 0;
+    if (cap == NULL || out_buf == NULL) return 0;
     size_t total = (size_t)cap->w * (size_t)cap->h * 4;
     if (out_len < total) return 0;
+    if (cap->wgc_mapped != NULL) {
+        return (uint64_t)rs_wgc_mapped_copy_rgba(cap->wgc_mapped, out_buf, out_len);
+    }
+    if (cap->rgba == NULL) return 0;
     memcpy(out_buf, cap->rgba, total);
     return (uint64_t)total;
+}
+
+int32_t rs_cap_save_png(uint64_t handle, const uint8_t *path_utf8, size_t path_len) {
+    RsCaptureBuf *cap = (RsCaptureBuf *)(uintptr_t)handle;
+    if (cap == NULL || path_utf8 == NULL || path_len == 0 || cap->w == 0 || cap->h == 0) return 0;
+    if (cap->wgc_mapped != NULL) {
+        return rs_wgc_mapped_save_png(cap->wgc_mapped, path_utf8, path_len);
+    }
+    if (cap->rgba != NULL) {
+        return rs_png_save_pixels(path_utf8, path_len, cap->rgba, (size_t)cap->w * 4,
+                                  (int)cap->w, (int)cap->h, RS_PNG_FMT_RGBA8, NULL);
+    }
+    return 0;
 }
 
 void rs_cap_free(uint64_t handle) {
     RsCaptureBuf *cap = (RsCaptureBuf *)(uintptr_t)handle;
     if (cap == NULL) return;
+    if (cap->wgc_mapped != NULL) rs_wgc_mapped_free(cap->wgc_mapped);
     if (cap->rgba != NULL) free(cap->rgba);
     free(cap);
 }
