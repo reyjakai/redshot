@@ -16,6 +16,8 @@ priv struct CliErrOut {
 @derive(std.Json)
 priv struct CliWindowItem {
     pub title: str
+    pub process: str
+    pub pid: u32
     pub x: i32
     pub y: i32
     pub w: i32
@@ -32,6 +34,7 @@ priv struct CliListOut {
 priv struct CliShotOut {
     pub ok: bool
     pub mode: str
+    pub method: str
     pub title: str
     pub x: i32
     pub y: i32
@@ -45,6 +48,7 @@ priv struct CliShotOut {
 priv struct CliVideoOut {
     pub ok: bool
     pub mode: str
+    pub method: str
     pub title: str
     pub x: i32
     pub y: i32
@@ -564,11 +568,16 @@ priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
 
 priv fn run_cli_list_windows() -> u8 needs { redshot_native.RedshotSys, std.sys.Stdio } {
     redshot_native.attach_console()
-    let wins: Vec<redshot_native.WindowEntry> = redshot_native.list_windows()
+    let .Some(wins) = redshot_native.list_windows_checked() else {
+        let detail: str = redshot_native.last_error()
+        return emit_cli_err(if detail.is_empty() { "Failed to list windows" } else { detail })
+    }
     let items: Vec<CliWindowItem> = []
     for w in wins {
         items.push(CliWindowItem {
             title: w.title.clone(),
+            process: w.process.clone(),
+            pid: w.pid,
             x: w.rect.x,
             y: w.rect.y,
             w: w.rect.w,
@@ -576,6 +585,58 @@ priv fn run_cli_list_windows() -> u8 needs { redshot_native.RedshotSys, std.sys.
         })
     }
     let raw: str = std.json.encode<CliListOut>(CliListOut { ok: true, windows: move items })
+    stdout_line(raw)
+    0u8
+}
+
+priv fn finalize_cli_shot(
+    mode: str,
+    method: str,
+    title: str,
+    rect: redshot_core.RectI,
+    move cap: redshot_native.CaptureResult,
+    out_opt: Option<str>,
+    do_ocr: bool,
+) -> u8 needs {
+    redshot_native.RedshotSys,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let cfg: redshot_core.AppConfig = load_config()
+    let out_path: str = if out_opt is .Some(p) && !p.is_empty() {
+        p.clone()
+    } else {
+        let raw_name: str = redshot_core.format_capture_filename_now(title, cfg.default_format)
+        let (_, full_p): (str, str) = redshot_core.resolve_unique_save_path(cfg.save_dir, raw_name)
+        full_p
+    }
+    ensure_parent_dir(out_path)
+    let fmt: redshot_core.ImageFormat = redshot_core.image_format_from_path(out_path)
+    let cw: u32 = cap.w
+    let ch: u32 = cap.h
+    let ocr_txt: str = if do_ocr {
+        redshot_native.ocr_extract_text(cw, ch, cap.rgba.view_of())
+    } else {
+        ""
+    }
+    if !redshot_native.save_image_owned(out_path, fmt, cfg.jpeg_quality, cw, ch, move cap.rgba) {
+        return emit_cli_err("Failed to save screenshot to ${out_path}")
+    }
+    let raw: str = std.json.encode<CliShotOut>(CliShotOut {
+        ok: true,
+        mode: mode.clone(),
+        method: method.clone(),
+        title: title.clone(),
+        x: rect.x,
+        y: rect.y,
+        w: cw,
+        h: ch,
+        path: out_path,
+        ocr: ocr_txt,
+    })
     stdout_line(raw)
     0u8
 }
@@ -599,40 +660,67 @@ priv fn run_cli_shot(
     if delay_ms > 0u32 {
         redshot_native.sleep_ms(delay_ms)
     }
-    let .Some(cap) = redshot_native.capture_rect(rect, include_cursor) else {
-        return emit_cli_err("Capture failed for rect ${rect.x},${rect.y},${rect.w},${rect.h}")
+    let .Some((cap, method)) = redshot_native.capture_rect_with_method(rect, include_cursor) else {
+        let detail: str = redshot_native.last_error()
+        return emit_cli_err(if detail.is_empty() { "Capture failed for rect ${rect.x},${rect.y},${rect.w},${rect.h}" } else { detail })
     }
-    let cfg: redshot_core.AppConfig = load_config()
-    let out_path: str = if out_opt is .Some(p) && !p.is_empty() {
-        p.clone()
-    } else {
-        let raw_name: str = redshot_core.format_capture_filename_now(title, cfg.default_format)
-        let (_, full_p): (str, str) = redshot_core.resolve_unique_save_path(cfg.save_dir, raw_name)
-        full_p
+    finalize_cli_shot(mode, method, title, rect, move cap, out_opt, do_ocr)
+}
+
+priv fn run_cli_shot_screen(
+    out_opt: Option<str>,
+    include_cursor: bool,
+    delay_ms: u32,
+    do_ocr: bool,
+) -> u8 needs {
+    redshot_native.RedshotSys,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    if delay_ms > 0u32 {
+        redshot_native.sleep_ms(delay_ms)
     }
-    ensure_parent_dir(out_path)
-    let fmt: redshot_core.ImageFormat = redshot_core.image_format_from_path(out_path)
-    if !redshot_native.save_image(out_path, fmt, cfg.jpeg_quality, cap.w, cap.h, cap.rgba.view_of()) {
-        return emit_cli_err("Failed to save screenshot to ${out_path}")
+    let .Some((cap, method)) = redshot_native.capture_screen_headless(include_cursor) else {
+        let detail: str = redshot_native.last_error()
+        return emit_cli_err(if detail.is_empty() { "Fullscreen capture failed" } else { detail })
     }
-    let ocr_txt: str = if do_ocr {
-        redshot_native.ocr_extract_text(cap.w, cap.h, cap.rgba.view_of())
-    } else {
-        ""
+    let rect: redshot_core.RectI = cap.rect
+    let title: str = if cap.title.is_empty() { "FullScreen" } else { cap.title.clone() }
+    finalize_cli_shot("shot-screen", method, title, rect, move cap, out_opt, do_ocr)
+}
+
+priv fn run_cli_shot_window(
+    target: redshot_native.WindowTarget,
+    out_opt: Option<str>,
+    include_cursor: bool,
+    delay_ms: u32,
+    do_ocr: bool,
+) -> u8 needs {
+    redshot_native.RedshotSys,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    if delay_ms > 0u32 {
+        redshot_native.sleep_ms(delay_ms)
     }
-    let raw: str = std.json.encode<CliShotOut>(CliShotOut {
-        ok: true,
-        mode: mode.clone(),
-        title: title.clone(),
-        x: rect.x,
-        y: rect.y,
-        w: cap.w,
-        h: cap.h,
-        path: out_path,
-        ocr: ocr_txt,
-    })
-    stdout_line(raw)
-    0u8
+    match redshot_native.capture_window_hwnd(target.hwnd, include_cursor) {
+        .Captured { cap, method } => {
+            let final_rect: redshot_core.RectI = if cap.rect.w > 0 && cap.rect.h > 0 { cap.rect } else { target.rect }
+            let final_title: str = if !cap.title.is_empty() { cap.title.clone() } else { target.title.clone() }
+            finalize_cli_shot("shot-window", method, final_title, final_rect, move cap, out_opt, do_ocr)
+        },
+        .Minimized => emit_cli_err("Window '${target.title}' is minimized and cannot be captured"),
+        .Failed => {
+            let detail: str = redshot_native.last_error()
+            emit_cli_err(if detail.is_empty() { "Window capture failed for '${target.title}'" } else { detail })
+        },
+    }
 }
 
 priv fn run_cli_record(
@@ -685,6 +773,7 @@ priv fn run_cli_record(
     let raw: str = std.json.encode<CliVideoOut>(CliVideoOut {
         ok: true,
         mode: mode.clone(),
+        method: "screen",
         title: title.clone(),
         x: rect.x,
         y: rect.y,
@@ -720,6 +809,8 @@ pub fn main() -> u8 {
         let video_worker_shm: Option<str> = .None
         let open_file_arg: Option<str> = .None
         let do_list_windows: bool = false
+        let do_shot_screen: bool = false
+        let cli_display: Option<str> = .None
         let cli_shot_win: Option<str> = .None
         let cli_shot_rect: Option<str> = .None
         let cli_rec_win: Option<str> = .None
@@ -738,11 +829,12 @@ pub fn main() -> u8 {
                 stdout_line("Redshot v${redshot_core.APP_VERSION} — Native Blood Screenshot & Video Capture Tool")
                 stdout_line("Interactive: redshot [--tray | --region | --window | --full | --ocr | --record | --delay <sec> | --open <file>]")
                 stdout_line("Agent / CLI (headless JSON output on stdout, zero editor/HUD):")
-                stdout_line("  redshot --list-windows")
-                stdout_line("  redshot --shot-window <title-substr> [--out <file.png>] [--cursor] [--ocr] [--delay <sec>]")
-                stdout_line("  redshot --shot-rect <x,y,w,h>        [--out <file.png>] [--cursor] [--ocr] [--delay <sec>]")
-                stdout_line("  redshot --record-window <title>      [--out <file.mp4>] [--duration <sec>] [--fps <30|60>] [--cursor] [--no-hud|--hud]")
-                stdout_line("  redshot --record-rect <x,y,w,h>      [--out <file.mp4>] [--duration <sec>] [--fps <30|60>] [--cursor] [--no-hud|--hud]")
+                stdout_line("  redshot [--display :N] --list-windows")
+                stdout_line("  redshot [--display :N] --shot-screen [--out <file.png>] [--cursor] [--ocr] [--delay <sec>]")
+                stdout_line("  redshot [--display :N] --shot-window <title-or-xid> [--out <file.png>] [--cursor] [--ocr] [--delay <sec>]")
+                stdout_line("  redshot [--display :N] --shot-rect <x,y,w,h>        [--out <file.png>] [--cursor] [--ocr] [--delay <sec>]")
+                stdout_line("  redshot [--display :N] --record-window <title>      [--out <file.mp4>] [--duration <sec>] [--fps <30|60>] [--cursor] [--no-hud|--hud]")
+                stdout_line("  redshot [--display :N] --record-rect <x,y,w,h>      [--out <file.mp4>] [--duration <sec>] [--fps <30|60>] [--cursor] [--no-hud|--hud]")
                 stdout_line("Maintenance: redshot [--update [--yes] | --check-update | --version]")
                 return 0u8
             } else if a == "--version" || a == "-V" {
@@ -770,6 +862,14 @@ pub fn main() -> u8 {
                 oneshot_record = true
             } else if a == "--list-windows" {
                 do_list_windows = true
+            } else if a == "--shot-screen" || a == "--shot-full" {
+                do_shot_screen = true
+            } else if a == "--display" && i + 1u64 < args.len() {
+                cli_display = .Some(args[i + 1u64].clone())
+                i += 1u64
+            } else if a.starts_with("--display=") {
+                let dval: str = std.text.from_utf8_lossy(std.bytes.of_str(a).view_of()[10u64..std.bytes.of_str(a).len()])
+                cli_display = .Some(dval)
             } else if a == "--shot-window" && i + 1u64 < args.len() {
                 cli_shot_win = .Some(args[i + 1u64].clone())
                 i += 1u64
@@ -829,16 +929,33 @@ pub fn main() -> u8 {
         }
         redshot_native.video_set_worker_mode(true)
 
+        // Apply optional X11 display override (e.g. `--display :120` when DISPLAY is unset)
+        if cli_display is .Some(disp) {
+            redshot_native.set_display(disp)
+        }
+
         // Non-interactive Agent / Automation CLI modes (JSON on stdout, zero editor/tray hijack)
         if do_list_windows {
             return run_cli_list_windows()
         }
+        if do_shot_screen {
+            redshot_native.attach_console()
+            return run_cli_shot_screen(cli_out, cli_cursor, cli_delay_ms, cli_ocr)
+        }
         if cli_shot_win is .Some(q) {
             redshot_native.attach_console()
-            let .Some(win) = redshot_native.find_window(q) else {
-                return emit_cli_err("No visible window matching '${q}'")
+            match redshot_native.find_window_target(q) {
+                .Found(target) => {
+                    return run_cli_shot_window(target, cli_out, cli_cursor, cli_delay_ms, cli_ocr)
+                },
+                .Minimized(mtitle) => {
+                    return emit_cli_err("Window '${mtitle}' is minimized and cannot be captured")
+                },
+                .NotFound => {
+                    let detail: str = redshot_native.last_error()
+                    return emit_cli_err(if detail.is_empty() { "No visible window matching '${q}'" } else { detail })
+                },
             }
-            return run_cli_shot("shot-window", win.title, win.rect, cli_out, cli_cursor, cli_delay_ms, cli_ocr)
         }
         if cli_shot_rect is .Some(spec) {
             redshot_native.attach_console()

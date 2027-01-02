@@ -34,15 +34,29 @@ pub const CUR_HAND: i32 = 2
 pub const CUR_MOVE: i32 = 3
 pub const CUR_IBEAM: i32 = 4
 
+pub const CAP_METHOD_SCREEN: i32 = 0
+pub const CAP_METHOD_WGC: i32 = 1
+pub const CAP_METHOD_PRINTWINDOW: i32 = 2
+pub const CAP_METHOD_X11: i32 = 3
+pub const CAP_METHOD_XSHM: i32 = 4
+pub const CAP_METHOD_WAYLAND: i32 = 5
+pub const WIN_ERR_MINIMIZED: i32 = -1
+
 pub shareable extern service RedshotSys {
     fn init_dpi_awareness() = "rs_init_dpi_awareness"
     fn sleep_ms(ms: u32) = "rs_sleep_ms"
+    fn set_display(disp: [u8]) = "rs_set_display"
+    fn has_display_override() -> i32 = "rs_has_display_override"
+    fn last_error(mut out_buf: [u8]) -> i32 = "rs_last_error"
+    fn last_capture_method() -> i32 = "rs_last_capture_method"
     fn capture_region_interactive(include_cursor: i32, mut out_rect: [i32]) -> u64 = "rs_capture_region_interactive"
     fn select_region_rect(mut out_rect: [i32]) -> i32 = "rs_select_region_rect"
     fn capture_active_window(include_cursor: i32, mut out_rect: [i32]) -> u64 = "rs_capture_active_window"
     fn capture_fullscreen(include_cursor: i32, mut out_rect: [i32]) -> u64 = "rs_capture_fullscreen"
     fn capture_rect(x: i32, y: i32, w: i32, h: i32, include_cursor: i32) -> u64 = "rs_capture_rect"
+    fn capture_window_hwnd(hwnd: u64, include_cursor: i32, mut out_rect: [i32], mut out_method: [i32]) -> u64 = "rs_capture_window_hwnd"
     fn find_window_rect(query: [u8], mut out_rect: [i32], mut out_title: [u8]) -> i32 = "rs_find_window_rect"
+    fn find_window_target(query: [u8], mut out_rect: [i32], mut out_hwnd: [u64], mut out_title: [u8]) -> i32 = "rs_find_window_target"
     fn list_windows(mut out_buf: [u8]) -> i32 = "rs_list_windows"
     fn cap_get_dims(handle: u64, mut out_wh: [u32]) -> i32 = "rs_cap_get_dims"
     fn cap_get_title(handle: u64, mut out_buf: [u8]) -> i32 = "rs_cap_get_title"
@@ -123,7 +137,36 @@ pub struct CaptureResult {
 
 pub struct WindowEntry {
     pub title: str
+    pub process: str = ""
+    pub pid: u32 = 0u32
     pub rect: redshot_core.RectI
+}
+
+pub struct WindowTarget {
+    pub hwnd: u64
+    pub title: str
+    pub rect: redshot_core.RectI
+}
+
+pub enum WindowLookup {
+    Found(WindowTarget)
+    Minimized(str)
+    NotFound
+}
+
+pub enum WindowCaptureOutcome {
+    Captured { cap: CaptureResult, method: str }
+    Minimized
+    Failed
+}
+
+pub fn capture_method_name(m: i32) -> str {
+    if m == CAP_METHOD_WGC { "wgc" }
+    else if m == CAP_METHOD_PRINTWINDOW { "printwindow" }
+    else if m == CAP_METHOD_XSHM { "xshm" }
+    else if m == CAP_METHOD_X11 { "x11" }
+    else if m == CAP_METHOD_WAYLAND { "wayland" }
+    else { "screen" }
 }
 
 priv fn decode_utf8_prefix(buf: [u8], n: i32) -> str {
@@ -201,7 +244,10 @@ priv fn run_cmd_fire(program: str, args: [str]) needs { std.sys.Process } {
     let _ = run_cmd_stdout(program, args)
 }
 
-priv fn is_wayland() -> bool needs { std.sys.Env } {
+priv fn is_wayland() -> bool needs { RedshotSys, std.sys.Env } {
+    if RedshotSys.has_display_override() != 0 {
+        return false
+    }
     std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .Some(_)
 }
 
@@ -299,6 +345,18 @@ priv fn make_headless_gradient(w: u32, h: u32) -> CaptureResult {
 
 pub fn init_dpi() needs { RedshotSys } { RedshotSys.init_dpi_awareness() }
 pub fn sleep_ms(ms: u32) needs { RedshotSys } { RedshotSys.sleep_ms(ms) }
+pub fn set_display(disp: str) needs { RedshotSys } {
+    let db: Vec<u8> = std.bytes.of_str(disp)
+    RedshotSys.set_display(db.view_of())
+}
+pub fn last_error() -> str needs { RedshotSys } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n: i32 = RedshotSys.last_error(mut buf.items.slice_mut(0u64, 512u64))
+    decode_utf8_prefix(buf.view_of(), n)
+}
+pub fn last_capture_method_name() -> str needs { RedshotSys } {
+    capture_method_name(RedshotSys.last_capture_method())
+}
 pub fn attach_console() needs { RedshotSys } { RedshotSys.os_attach_console() }
 pub fn signal_existing_quit() needs { RedshotSys } { RedshotSys.os_signal_existing_quit() }
 pub fn set_tray_post_action(action_id: i32) needs { RedshotSys } { RedshotSys.os_set_tray_post_action(action_id) }
@@ -343,10 +401,24 @@ pub fn capture_fullscreen(include_cursor: bool) -> Option<CaptureResult> needs {
     if consume_capture(h, redshot_core.RectI { x: r[0u64], y: r[1u64], w: r[2u64], h: r[3u64] }) is .Some(cap) {
         return .Some(move cap)
     }
-    if std.os.target() is .Linux && std.sys.Env.var_non_empty("DISPLAY") is .None && !is_wayland() {
+    if std.os.target() is .Linux && RedshotSys.has_display_override() == 0 && std.sys.Env.var_non_empty("DISPLAY") is .None && !is_wayland() {
         return .Some(make_headless_gradient(1280u32, 720u32))
     }
     .None
+}
+
+pub fn capture_screen_headless(include_cursor: bool) -> Option<(CaptureResult, str)> needs { RedshotSys, std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Linux && is_wayland() {
+        if capture_wayland_grim(.None, redshot_core.RectI { x: 0, y: 0, w: 0, h: 0 }, "FullScreen") is .Some(cap) {
+            return .Some((move cap, "wayland"))
+        }
+    }
+    let r: Vec<i32> = Vec.filled(4u64, 0i32)
+    let h: u64 = RedshotSys.capture_fullscreen(if include_cursor { 1 } else { 0 }, mut r.items.slice_mut(0u64, 4u64))
+    let .Some(cap) = consume_capture(h, redshot_core.RectI { x: r[0u64], y: r[1u64], w: r[2u64], h: r[3u64] }) else {
+        return .None
+    }
+    .Some((move cap, last_capture_method_name()))
 }
 
 pub fn capture_rect(rect: redshot_core.RectI, include_cursor: bool) -> Option<CaptureResult> needs { RedshotSys, std.sys.Env, std.sys.Process } {
@@ -358,6 +430,64 @@ pub fn capture_rect(rect: redshot_core.RectI, include_cursor: bool) -> Option<Ca
     }
     let h: u64 = RedshotSys.capture_rect(rect.x, rect.y, rect.w, rect.h, if include_cursor { 1 } else { 0 })
     consume_capture(h, rect)
+}
+
+pub fn capture_rect_with_method(rect: redshot_core.RectI, include_cursor: bool) -> Option<(CaptureResult, str)> needs { RedshotSys, std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Linux && is_wayland() {
+        let geom: str = "${rect.x},${rect.y} ${rect.w}x${rect.h}"
+        if capture_wayland_grim(.Some(geom), rect, "Region") is .Some(cap) {
+            return .Some((move cap, "wayland"))
+        }
+    }
+    let h: u64 = RedshotSys.capture_rect(rect.x, rect.y, rect.w, rect.h, if include_cursor { 1 } else { 0 })
+    let .Some(cap) = consume_capture(h, rect) else { return .None }
+    .Some((move cap, last_capture_method_name()))
+}
+
+pub fn find_window_target(query: str) -> WindowLookup needs { RedshotSys } {
+    if query.is_empty() { return .NotFound }
+    let qb: Vec<u8> = std.bytes.of_str(query)
+    let r: Vec<i32> = Vec.filled(4u64, 0i32)
+    let hw: Vec<u64> = Vec.filled(1u64, 0u64)
+    let tbuf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let n: i32 = RedshotSys.find_window_target(
+        qb.view_of(),
+        mut r.items.slice_mut(0u64, 4u64),
+        mut hw.items.slice_mut(0u64, 1u64),
+        mut tbuf.items.slice_mut(0u64, 512u64),
+    )
+    if n < 0 {
+        let mlen: i32 = -n
+        let mtitle: str = decode_utf8_prefix(tbuf.view_of(), mlen)
+        return .Minimized(if mtitle.is_empty() { query.clone() } else { mtitle })
+    }
+    if n == 0 || r[2u64] < 4 || r[3u64] < 4 {
+        return .NotFound
+    }
+    let title: str = decode_utf8_prefix(tbuf.view_of(), n)
+    .Found(WindowTarget {
+        hwnd: hw[0u64],
+        title: title,
+        rect: redshot_core.RectI { x: r[0u64], y: r[1u64], w: r[2u64], h: r[3u64] },
+    })
+}
+
+pub fn capture_window_hwnd(hwnd: u64, include_cursor: bool) -> WindowCaptureOutcome needs { RedshotSys } {
+    let r: Vec<i32> = Vec.filled(4u64, 0i32)
+    let m: Vec<i32> = Vec.filled(1u64, CAP_METHOD_SCREEN)
+    let h: u64 = RedshotSys.capture_window_hwnd(
+        hwnd,
+        if include_cursor { 1 } else { 0 },
+        mut r.items.slice_mut(0u64, 4u64),
+        mut m.items.slice_mut(0u64, 1u64),
+    )
+    if m[0u64] == WIN_ERR_MINIMIZED {
+        if h != 0u64 { RedshotSys.cap_free(h) }
+        return .Minimized
+    }
+    let rect: redshot_core.RectI = redshot_core.RectI { x: r[0u64], y: r[1u64], w: r[2u64], h: r[3u64] }
+    let .Some(cap) = consume_capture(h, rect) else { return .Failed }
+    .Captured { cap: move cap, method: capture_method_name(m[0u64]) }
 }
 
 pub fn find_window(query: str) -> Option<WindowEntry> needs { RedshotSys } {
@@ -372,24 +502,49 @@ pub fn find_window(query: str) -> Option<WindowEntry> needs { RedshotSys } {
     let title: str = decode_utf8_prefix(tbuf.view_of(), n)
     .Some(WindowEntry {
         title: title,
+        process: "",
+        pid: 0u32,
         rect: redshot_core.RectI { x: r[0u64], y: r[1u64], w: r[2u64], h: r[3u64] },
     })
 }
 
-pub fn list_windows() -> Vec<WindowEntry> needs { RedshotSys } {
+pub fn list_windows_checked() -> Option<Vec<WindowEntry>> needs { RedshotSys } {
     let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
     let n: i32 = RedshotSys.list_windows(mut buf.items.slice_mut(0u64, 65536u64))
+    if n < 0 {
+        return .None
+    }
     let raw: str = decode_utf8_prefix(buf.view_of(), n)
     let out: Vec<WindowEntry> = []
     for line in raw.lines() {
         if line.is_empty() { continue }
         let parts: Vec<str> = line.split("\t")
-        if parts.len() < 2u64 { continue }
-        if redshot_core.parse_rect_spec(parts[0u64]) is .Some(rect) {
-            out.push(WindowEntry { title: parts[1u64].clone(), rect: rect })
+        if parts.len() >= 4u64 {
+            if redshot_core.parse_rect_spec(parts[0u64]) is .Some(rect) {
+                let pid_u64: u64 = try { std.num.parse_u64(parts[1u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                out.push(WindowEntry {
+                    title: parts[3u64].clone(),
+                    process: parts[2u64].clone(),
+                    pid: pid_u64.to_u32(),
+                    rect: rect,
+                })
+            }
+        } else if parts.len() >= 2u64 {
+            if redshot_core.parse_rect_spec(parts[0u64]) is .Some(rect) {
+                out.push(WindowEntry {
+                    title: parts[1u64].clone(),
+                    process: "",
+                    pid: 0u32,
+                    rect: rect,
+                })
+            }
         }
     }
-    out
+    .Some(move out)
+}
+
+pub fn list_windows() -> Vec<WindowEntry> needs { RedshotSys } {
+    list_windows_checked() ?? []
 }
 
 /// Interactive region picker returning only screen coordinates (for video capture).
@@ -472,6 +627,10 @@ pub fn bench_region_overlay() -> (f64, f64, f64) needs { RedshotSys } {
 
 pub fn save_image(path: str, fmt: redshot_core.ImageFormat, jpeg_quality: u32, w: u32, h: u32, rgba: [u8]) -> bool needs { std.sys.Fs } {
     redshot_core.save_image_file(path, fmt, jpeg_quality, w, h, rgba)
+}
+
+pub fn save_image_owned(path: str, fmt: redshot_core.ImageFormat, jpeg_quality: u32, w: u32, h: u32, move rgba: Vec<u8>) -> bool needs { std.sys.Fs } {
+    redshot_core.save_image_file_owned(path, fmt, jpeg_quality, w, h, move rgba)
 }
 
 pub fn load_image_file(path: str) -> Option<CaptureResult> needs { std.sys.Fs } {
