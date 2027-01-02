@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/reyjakai/redshot/releases/download/v0.5.0/redshot.exe",
-            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            "hash": "ed22952eea9a9996679a410639a31f639c204653a050f55d06bbca371d98e423"
         }
     },
     "bin": "redshot.exe",
